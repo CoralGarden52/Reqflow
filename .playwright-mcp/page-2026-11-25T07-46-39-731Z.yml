@@ -1,0 +1,20 @@
+- generic [ref=f2e2]:
+  - complementary [ref=f2e3]:
+    - generic [ref=f2e4]:
+      - generic [ref=f2e5]:
+        - img "ReqFlow" [ref=f2e6]
+        - generic [ref=f2e7]: ReqFlow
+      - button "收起侧栏" [ref=f2e8] [cursor=pointer]
+    - navigation "Primary" [ref=f2e11]:
+      - button "新建对话" [ref=f2e12] [cursor=pointer]
+      - button "定时任务" [ref=f2e17] [cursor=pointer]
+      - button "插件" [ref=f2e24] [cursor=pointer]
+    - generic [ref=f2e30]: 项目
+    - generic [ref=f2e31]: 还没有会话
+    - button "default 用户" [ref=f2e34] [cursor=pointer]:
+      - generic [ref=f2e39]:
+        - generic [ref=f2e40]: default
+        - generic [ref=f2e41]: 用户
+  - generic [ref=f2e42]:
+    - heading "个人助理" [level=3] [ref=f2e44]
+    - paragraph [ref=f2e46]: 加载中…

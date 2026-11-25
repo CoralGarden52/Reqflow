@@ -1,0 +1,106 @@
+{
+  "name": "reqflow-desktop",
+  "version": "1.5.0",
+  "private": true,
+  "description": "Electron shell around the reqflow gateway. Mechanism only: process lifecycle and one window.",
+  "author": "XuMing <xuming624@qq.com>",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/shibing624/reqflow",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder",
+    "dist:mac": "electron-builder --mac",
+    "dist:win": "electron-builder --win",
+    "dist:linux": "electron-builder --linux"
+  },
+  "devDependencies": {
+    "electron": "^43.4.1",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "io.github.shibing624.reqflow",
+    "productName": "ReqFlow",
+    "copyright": "Copyright © 2026 XuMing",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "gateway.js",
+      "runtime.js",
+      "port-memory.js",
+      "util.js",
+      "package.json",
+      "build/reqflow-icon.png"
+    ],
+    "npmRebuild": false,
+    "artifactName": "reqflow-desktop-${platform}-${arch}.${ext}",
+    "toolsets": {
+      "appimage": "1.0.3"
+    },
+    "appImage": {
+      "artifactName": "ReqFlow-${arch}.${ext}",
+      "executableArgs": ["--no-sandbox"]
+    },
+    "mac": {
+      "icon": "build/reqflow-icon.png",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "category": "public.app-category.developer-tools",
+      "darkModeSupport": true
+    },
+    "dmg": {
+      "title": "ReqFlow ${version}"
+    },
+    "win": {
+      "icon": "build/reqflow-icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "linux": {
+      "icon": "build/reqflow-icon.png",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Development",
+      "synopsis": "Local agent workbench: CLI, Web and Desktop over one ~/.reqflow",
+      "desktop": {
+        "entry": {
+          "Name": "ReqFlow",
+          "Comment": "Local agent workbench"
+        }
+      }
+    }
+  }
+}

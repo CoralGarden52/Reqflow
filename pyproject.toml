@@ -1,0 +1,329 @@
+[project]
+name = "reqflow"
+version = "1.5.0"
+description = "ReqFlow: A lightweight Python SDK for building AI agents with persistent memory and self-evolution"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "XuMing", email = "xuming624@qq.com" }]
+keywords = ["ai", "agent", "llm", "sdk", "agentic"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Intended Audience :: Science/Research",
+    "Development Status :: 5 - Production/Stable",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Operating System :: OS Independent",
+    "License :: OSI Approved :: Apache Software License",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# ─────────────────────────────────────────────────────────
+# Core dependencies (M1-核心 A+ 方案：20 个)
+#   包含 Agent 运行时 + 默认产品化能力（Workspace + CLI + DeepAgent 内置工具）
+#   保证 `reqflow` CLI 开箱即用
+# ─────────────────────────────────────────────────────────
+dependencies = [
+    # ── 真核心（Agent / Model / Tool 运行时）──
+    "openai>=2.51.0",             # Responses compact + OpenAI-compatible providers
+    "anthropic>=0.40",            # Claude 直接默认装（reqflow 主推 provider）
+    "pydantic>=2.0",
+    "httpx>=0.26",                # AsyncClient(proxy=...) 单数参数自 0.26 起
+    "Pillow>=10.0",               # 多模态图片编码与格式检测
+    "aiofiles>=23.0",
+    "tiktoken>=0.5",
+    "pyyaml>=6.0",
+    "ruamel.yaml>=0.17",
+    "python-dotenv>=1.0",
+    "typing_extensions>=4.0",
+    # ── 默认产品化能力（reqflow 差异化卖点，必装）──
+    "python-frontmatter>=1.0",    # workspace: AGENTS.md / MEMORY.md / skills 解析
+    "prompt-toolkit>=3.0",        # cli: 交互式终端
+    "rich>=13.0",                 # cli: 终端渲染（workspace 也用）
+    # ── DeepAgent 默认内置工具的依赖（CLI 开箱即用）──
+    "beautifulsoup4>=4.12",       # BaiduSearchTool / UrlCrawlerTool 解析 HTML
+    "lxml>=4.9",                  # bs4 高性能后端
+    "markdownify>=0.11",          # MarkdownConverter: HTML → Markdown
+    "requests>=2.31",             # UrlCrawlerTool 同步请求
+    "puremagic>=1.15",            # MarkdownConverter 识别文件 MIME 类型
+    "tqdm>=4.65",                 # 通用进度条
+]
+
+[project.optional-dependencies]
+
+# ═══════════════════════════════════════════════════════════
+# Model providers (OpenAI / Anthropic 默认装；其他按需)
+# ═══════════════════════════════════════════════════════════
+ollama   = ["ollama>=0.1"]
+azure    = ["azure-ai-inference>=1.0", "aiohttp"]
+litellm  = ["litellm<=1.82.6"]
+google   = ["google-genai>=1.0"]
+groq     = ["groq>=0.4"]
+mistral  = ["mistralai>=1.0"]
+cohere   = ["cohere>=5.0"]
+bedrock  = ["boto3", "aioboto3"]
+
+# ═══════════════════════════════════════════════════════════
+# Protocols
+# ═══════════════════════════════════════════════════════════
+mcp = ["mcp>=2,<3"]
+acp = ["websockets>=12.0"]
+
+# ═══════════════════════════════════════════════════════════
+# RAG + Vector DBs + Embedders + Rerankers
+# ═══════════════════════════════════════════════════════════
+rag      = ["scikit-learn>=1.3", "numpy>=1.24"]
+
+# Vector DBs（细粒度，参照 agno）
+chroma   = ["chromadb>=0.4"]
+lancedb  = ["lancedb>=0.26.0", "tantivy"]
+qdrant   = ["qdrant-client>=1.7"]
+pgvector = ["pgvector>=0.2", "psycopg[binary]>=3.1"]
+pinecone = ["pinecone>=5.0"]
+milvus   = ["pymilvus>=2.5"]
+weaviate = ["weaviate-client>=4.0"]
+
+# Embedders
+huggingface = ["huggingface-hub>=0.20", "sentence-transformers>=2.0"]
+
+# ═══════════════════════════════════════════════════════════
+# Tools（细粒度，参照 agno）
+# ═══════════════════════════════════════════════════════════
+# 搜索
+ddg       = []
+wikipedia = ["wikipedia>=1.4"]
+serper    = []
+exa       = []
+bocha     = []
+tavily    = ["tavily-python>=0.3"]
+
+# 金融
+yfinance = ["yfinance>=0.2"]
+
+# 学术
+arxiv     = ["arxiv>=2.0"]
+newspaper = ["newspaper4k", "lxml_html_clean"]
+dblp      = []
+
+# 图像 / 视频
+dalle          = []
+cogview        = []
+cogvideo       = []
+ocr            = ["pytesseract>=0.3"]
+image-analysis = []
+video-analysis = []
+
+# 浏览器自动化 / 爬虫
+browser = ["playwright>=1.40"]
+# Note: bs4 / lxml / markdownify / requests / puremagic / tqdm 已在核心默认装
+# crawl extras 保留为占位（未来可加 trafilatura / readability 等高级解析能力）
+crawl   = []
+
+# 代码 / 数据
+jupyter = ["jupyter>=1.0", "ipykernel>=6.0"]
+sql     = ["sqlalchemy>=2.0"]
+e2b     = ["e2b_code_interpreter>=1.0"]  # 远端代码沙箱（E2BExecuteTool）
+
+# 通信 / 服务
+resend   = ["resend>=0.7"]
+volc-tts = []
+weather  = ["requests>=2.31"]
+
+# ═══════════════════════════════════════════════════════════
+# Tools 超级组合（参照 agno tools/storage/vectordbs）
+# ═══════════════════════════════════════════════════════════
+tools-search = [
+    "reqflow[ddg]",
+    "reqflow[wikipedia]",
+    "reqflow[serper]",
+    "reqflow[exa]",
+    "reqflow[bocha]",
+]
+tools-research = [
+    "reqflow[arxiv]",
+    "reqflow[wikipedia]",
+    "reqflow[newspaper]",
+    "reqflow[dblp]",
+]
+tools-finance = ["reqflow[yfinance]"]
+tools-media = [
+    "reqflow[dalle]",
+    "reqflow[cogview]",
+    "reqflow[cogvideo]",
+    "reqflow[ocr]",
+    "reqflow[image-analysis]",
+    "reqflow[video-analysis]",
+]
+tools-browser = [
+    "reqflow[browser]",
+    "reqflow[crawl]",
+]
+tools-extra = [
+    "reqflow[tools-search]",
+    "reqflow[tools-research]",
+    "reqflow[tools-finance]",
+    "reqflow[crawl]",
+]
+
+# Vector DBs 超级组合
+vectordbs = [
+    "reqflow[chroma]",
+    "reqflow[lancedb]",
+    "reqflow[qdrant]",
+    "reqflow[pgvector]",
+]
+
+# ═══════════════════════════════════════════════════════════
+# Storage
+# ═══════════════════════════════════════════════════════════
+postgres = ["psycopg[binary]>=3.1", "sqlalchemy>=2.0"]
+mysql    = ["pymysql>=1.1", "sqlalchemy>=2.0"]
+redis    = ["redis>=5.0"]
+mongo    = ["pymongo>=4.6"]
+storage  = [
+    "reqflow[sql]",
+    "reqflow[postgres]",
+    "reqflow[mysql]",
+    "reqflow[redis]",
+]
+
+# ═══════════════════════════════════════════════════════════
+# Gateway (FastAPI + IM + cron)
+# ═══════════════════════════════════════════════════════════
+gateway = [
+    "fastapi[standard]>=0.109",
+    "uvicorn[standard]>=0.27",
+    "websockets>=12.0",
+    "lark-oapi>=1.0",
+    "apscheduler>=3.10",
+    "croniter>=1.3",
+]
+telegram = ["reqflow[gateway]", "python-telegram-bot>=20.0"]
+discord  = ["reqflow[gateway]", "discord.py>=2.0"]
+slack    = ["reqflow[gateway]", "slack_sdk>=3.40", "websocket-client>=1.6"]
+qq       = ["reqflow[gateway]", "qq-botpy>=1.0"]
+wecom    = ["reqflow[gateway]", "wecom_aibot_sdk>=0.1"]
+dingtalk = ["reqflow[gateway]", "dingtalk-stream>=0.20"]
+wechat   = ["reqflow[gateway]", "qrcode>=7.0", "requests>=2.28", "pycryptodome>=3.20", "Pillow>=10.0", "graiax-silkcoder"]
+
+# ═══════════════════════════════════════════════════════════
+# Tracing / Observability
+# ═══════════════════════════════════════════════════════════
+langfuse      = ["langfuse>=5.0.4"]
+opentelemetry = ["opentelemetry-sdk", "opentelemetry-exporter-otlp"]
+tracing = [
+    "reqflow[langfuse]",
+    "reqflow[opentelemetry]",
+]
+
+# ═══════════════════════════════════════════════════════════
+# Models 超级组合
+# ═══════════════════════════════════════════════════════════
+models = [
+    "reqflow[ollama]",
+    "reqflow[azure]",
+    "reqflow[litellm]",
+    "reqflow[google]",
+    "reqflow[groq]",
+    "reqflow[mistral]",
+    "reqflow[cohere]",
+]
+
+# ═══════════════════════════════════════════════════════════
+# Full (一键装全家桶，对标 v1.3.5 完整能力)
+# ═══════════════════════════════════════════════════════════
+full = [
+    "reqflow[models]",
+    "reqflow[mcp]",
+    "reqflow[acp]",
+    "reqflow[rag]",
+    "reqflow[vectordbs]",
+    "reqflow[storage]",
+    "reqflow[tools-extra]",
+    "reqflow[tools-browser]",
+    "reqflow[tools-media]",
+    "reqflow[gateway]",
+    "reqflow[tracing]",
+    "reqflow[huggingface]",
+]
+
+# ═══════════════════════════════════════════════════════════
+# Dev
+# ═══════════════════════════════════════════════════════════
+dev = [
+    "pytest>=7.0",
+    "pytest-asyncio>=0.21",
+    "pytest-cov>=4.0",
+    "pytest-mock>=3.10",
+    "ruff>=0.1",
+    "mypy>=1.7",
+    "twine>=4.0",
+    "build>=1.0",
+]
+
+[project.scripts]
+reqflow = "reqflow.cli.main:main"
+reqflow-gateway = "reqflow.gateway.main:main"
+
+[project.urls]
+Homepage      = "https://github.com/shibing624/reqflow"
+Documentation = "https://shibing624.github.io/reqflow"
+Repository    = "https://github.com/shibing624/reqflow"
+Issues        = "https://github.com/shibing624/reqflow/issues"
+Changelog     = "https://github.com/shibing624/reqflow/blob/main/CHANGELOG.md"
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["reqflow*"]
+exclude = ["tests*", "examples*", "docs*", "scripts*"]
+
+[tool.setuptools.package-data]
+# gateway/ui is Vite output (gitignored; npm run build before python -m build).
+# js/html/css globs alone would ship a SPA whose KaTeX fonts and png/ico 404.
+reqflow = [
+    "py.typed",
+    "**/*.md",
+    "**/*.js",
+    "**/*.html",
+    "**/*.css",
+    "**/*.yaml",
+    "**/*.json",
+    "gateway/ui/*",
+    "gateway/ui/**/*",
+]
+
+[tool.setuptools.exclude-package-data]
+reqflow = ["**/.DS_Store"]
+
+[tool.pytest.ini_options]
+log_cli = true
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests", "evaluation/code_benchmark/tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]
+
+[tool.mypy]
+python_version = "3.10"
+check_untyped_defs = true
+no_implicit_optional = true
+warn_unused_configs = true
+ignore_missing_imports = true
+exclude = ["tests*"]

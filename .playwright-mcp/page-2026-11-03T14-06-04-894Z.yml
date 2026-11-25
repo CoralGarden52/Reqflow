@@ -1,0 +1,58 @@
+- generic [ref=f1e3]:
+  - complementary [ref=f1e4]:
+    - generic [ref=f1e5]: rivo✳
+    - button "开始新对话" [ref=f1e7] [cursor=pointer]
+    - navigation "工作区导航" [ref=f1e10]:
+      - button "对话" [ref=f1e11] [cursor=pointer]
+      - button "搜索会话 Ctrl K" [ref=f1e15] [cursor=pointer]:
+        - generic [ref=f1e19]: 搜索会话
+        - generic [ref=f1e20]: Ctrl K
+      - button "长期记忆" [ref=f1e21] [cursor=pointer]
+      - button "知识库" [ref=f1e31] [cursor=pointer]
+      - button "Agent 自进化" [ref=f1e35] [cursor=pointer]
+      - button "我的渠道" [ref=f1e40] [cursor=pointer]
+      - button "Trace 运行追踪" [ref=f1e47] [cursor=pointer]
+      - button "技能 Skills" [ref=f1e51] [cursor=pointer]
+    - generic [ref=f1e55]:
+      - text: 最近会话
+      - generic [ref=f1e56]: "0"
+    - paragraph [ref=f1e58]: 你的第一个想法，从这里开始。
+    - generic [ref=f1e59]:
+      - button "归档会话" [ref=f1e60] [cursor=pointer]
+      - button "工作区设置" [ref=f1e65] [cursor=pointer]
+      - generic [ref=f1e70]:
+        - generic [ref=f1e71]: 你
+        - strong [ref=f1e73]: 个人工作区
+        - button "退出" [ref=f1e74] [cursor=pointer]
+  - main [ref=f1e78]:
+    - generic [ref=f1e79]:
+      - strong [ref=f1e81]: 新对话
+      - button "切换执行详情" [ref=f1e83] [cursor=pointer]
+    - generic [ref=f1e85]:
+      - generic [ref=f1e87]:
+        - heading "你好，今天想做些什么？" [level=1] [ref=f1e92]
+        - paragraph [ref=f1e93]: 聊一个想法，找回一段记忆，或一起完成一件事。
+        - generic [ref=f1e94]:
+          - button "找回之前的讨论 从会话中重新连接思路" [ref=f1e95] [cursor=pointer]:
+            - strong [ref=f1e101]: 找回之前的讨论
+            - generic [ref=f1e102]: 从会话中重新连接思路
+          - button "理清思路与计划 把复杂的问题拆成下一步" [ref=f1e106] [cursor=pointer]:
+            - strong [ref=f1e115]: 理清思路与计划
+            - generic [ref=f1e116]: 把复杂的问题拆成下一步
+          - button "协作完成任务 让专业 Agent 分工处理" [ref=f1e120] [cursor=pointer]:
+            - strong [ref=f1e125]: 协作完成任务
+            - generic [ref=f1e126]: 让专业 Agent 分工处理
+        - generic [ref=f1e130]: 对话和工作记录保存在你的本地设备
+      - generic [ref=f1e134]:
+        - generic [ref=f1e135]:
+          - textbox "消息" [ref=f1e136]:
+            - /placeholder: 发消息，或描述你想完成的任务…
+          - generic [ref=f1e137]:
+            - generic [ref=f1e138]:
+              - button "Rivo Assistant" [ref=f1e139] [cursor=pointer]
+              - generic [ref=f1e146]:
+                - generic [ref=f1e151]: 执行模式
+                - combobox "执行模式" [ref=f1e152]:
+                  - option "单 Agent" [selected]
+            - button "发送" [disabled]
+        - generic [ref=f1e153]: Enter 发送 · Shift + Enter 换行

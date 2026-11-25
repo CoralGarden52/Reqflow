@@ -1,0 +1,203 @@
+# -*- coding: utf-8 -*-
+"""
+@author: evelyn(2193436736@qq.com)
+@description: Shared fixtures for all test modules.
+"""
+import asyncio
+import sys
+import os
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# IMPORTANT: disable reqflow's default file sink (~/.reqflow/logs/<date>.log)
+# for the entire pytest session. Tests deliberately trigger error paths
+# (e.g. "fts unavailable" mocks, fake corrupt sessions) and the resulting
+# WARNING/ERROR lines must NOT pollute the user's real CLI log file —
+# users tail that file and would mistake test-induced warnings for runtime
+# bugs.
+#
+# Must be set BEFORE any `import reqflow.*` because reqflow/config/env.py
+# reads this env var at import time and wires up loguru sinks immediately.
+# Empty string is the documented "disable file sink" sentinel in config/env.py.
+os.environ.setdefault("REQFLOW_LOG_FILE", "")
+
+# Runner egress installs lazily even in SDK/non-interactive paths. Never let a
+# test process execute the user's real hook consumers from ~/.reqflow.
+# Hook-specific tests install explicit in-memory configs or override this env.
+os.environ["REQFLOW_HOOKS_ENABLED"] = "0"
+
+# The gateway's local token gate is ON in production, and every existing
+# gateway test is about what a route *does*, not about how it is guarded — so
+# they run with the gate open rather than each one carrying a header. The gate
+# itself is covered by tests/gateway/test_gateway_auth.py, which turns it back
+# on explicitly (auth.auth_enabled() reads the env per request, so a test can).
+os.environ["GATEWAY_AUTH"] = "false"
+
+import atexit
+import shutil
+import tempfile
+
+# Runtime state under $REQFLOW_CACHE_DIR (the peers tree, and the gateway's
+# runtime.json holding a live port + token) must not be the user's real one:
+# a TestClient runs the gateway lifespan for real, and publishing from a test
+# would overwrite the record of the gateway they actually have running — a
+# desktop shell would then attach to a port nobody is listening on. Set before
+# any `import reqflow.*`, which reads this env at import time.
+_CACHE_TMPDIR = tempfile.mkdtemp(prefix="reqflow-test-cache-")
+os.environ["REQFLOW_CACHE_DIR"] = _CACHE_TMPDIR
+atexit.register(shutil.rmtree, _CACHE_TMPDIR, ignore_errors=True)
+
+import pytest
+from unittest.mock import AsyncMock, MagicMock
+from reqflow.agent import Agent
+from reqflow.model.base import Model
+from reqflow.model.response import ModelResponse
+
+
+@pytest.fixture(autouse=True)
+def _isolate_default_project_dir(monkeypatch):
+    """Prevent tests from spilling real files into ~/.reqflow/projects/.
+
+    SessionLog, tool-result spill, peers, and project.json all resolve paths
+    via ``project_store`` (live ``REQFLOW_PROJECTS_DIR`` env). Patch the env
+    for every test so accidental Agent/SessionLog construction cannot write
+    into this repo's real projects tree.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        monkeypatch.setenv("REQFLOW_PROJECTS_DIR", tmpdir)
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gateway_accounts():
+    """Keep the gateway's password hash and web sessions out of the real home.
+
+    ``auth.json`` lives under ``$REQFLOW_HOME`` (a cache wipe must not lose a
+    password), and ``REQFLOW_HOME`` is read at import — so the env var is not
+    the seam here; the store is. Skipped entirely without ``[gateway]``.
+    """
+    try:
+        from reqflow.gateway import accounts
+    except ImportError:
+        yield
+        return
+    with tempfile.TemporaryDirectory() as tmpdir:
+        accounts.use_store_for_tests(os.path.join(tmpdir, "auth.json"))
+        try:
+            yield
+        finally:
+            accounts.use_store_for_tests(accounts.AUTH_FILE)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_skill_dir(monkeypatch):
+    """Keep skill loading and skill CRUD off the user's real
+    ``~/.reqflow/skills``."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        monkeypatch.setenv("REQFLOW_SKILL_DIR", tmpdir)
+        monkeypatch.setattr("reqflow.config.REQFLOW_SKILL_DIR", tmpdir, raising=False)
+        monkeypatch.setattr("reqflow.skills.skill_loader.REQFLOW_SKILL_DIR", tmpdir, raising=False)
+        yield
+
+
+# ---------------------------------------------------------------------------
+# Simple tool helpers (usable as Agent tools)
+# ---------------------------------------------------------------------------
+
+def sync_add(a: int, b: int) -> str:
+    """Add two numbers synchronously."""
+    return str(a + b)
+
+
+def sync_multiply(a: int, b: int) -> str:
+    """Multiply two numbers synchronously."""
+    return str(a * b)
+
+
+async def async_search(query: str) -> str:
+    """Search for something asynchronously."""
+    await asyncio.sleep(0.01)
+    return f"Result for: {query}"
+
+
+async def async_slow_tool(seconds: float = 0.1) -> str:
+    """A slow async tool for timing tests."""
+    await asyncio.sleep(seconds)
+    return f"Completed after {seconds}s"
+
+
+def failing_tool() -> str:
+    """A tool that always raises."""
+    raise ValueError("Tool intentionally failed")
+
+
+async def async_failing_tool() -> str:
+    """An async tool that always raises."""
+    raise RuntimeError("Async tool intentionally failed")
+
+
+# ---------------------------------------------------------------------------
+# Model fixtures
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def mock_model_response():
+    """A simple ModelResponse with text content."""
+    return ModelResponse(content="Hello from mock model!")
+
+
+@pytest.fixture
+def mock_model(mock_model_response):
+    """A mock Model that returns a simple text response via async response()."""
+    model = MagicMock(spec=Model)
+    model.id = "mock-model"
+    model.name = "MockModel"
+    model.provider = "mock"
+    model.tools = None
+    model.functions = {}
+    model.function_call_stack = None
+    model.run_tools = True
+    model.tool_call_limit = None
+    model.system_prompt = None
+    model.instructions = None
+    model.use_structured_outputs = None
+    model.supports_structured_outputs = False
+    model.context_window = 128000
+    model.metrics = {}
+    model.response_format = None
+    model.session_id = None
+    model.user_id = None
+    model.agent_name = None
+    model.tool_choice = None
+
+    model.response = AsyncMock(return_value=mock_model_response)
+    model.response_stream = AsyncMock(return_value=_empty_async_iter())
+    model.get_tools_for_api = MagicMock(return_value=None)
+    model.add_tool = MagicMock()
+    model.sanitize_messages = Model.sanitize_messages
+    model.to_dict = MagicMock(return_value={"id": "mock-model"})
+    model.deactivate_function_calls = MagicMock()
+    return model
+
+
+@pytest.fixture
+def simple_agent(mock_model):
+    """An Agent with a mock model and no tools (for basic run tests)."""
+    agent = Agent(name="TestAgent", model=mock_model)
+    return agent
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+async def _empty_async_iter():
+    """An empty async iterator."""
+    return
+    yield  # noqa – makes this an async generator
+
+
+async def async_iter_from_list(items):
+    """Turn a list into an async iterator."""
+    for item in items:
+        yield item

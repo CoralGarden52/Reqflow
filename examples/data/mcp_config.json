@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "calc": {
+      "command": "python",
+      "args": ["../mcp/calc_server.py"]
+    }
+  }
+}

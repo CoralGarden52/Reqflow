@@ -1,0 +1,244 @@
+# -*- coding: utf-8 -*-
+"""
+@author:evelyn(2193436736@qq.com)
+@description: 
+Model factory: instantiates configured LLM models and loads cron tools.
+
+Extracted from AgentService to keep model creation logic independently testable
+and to reduce AgentService's responsibility count.
+"""
+import asyncio
+from typing import Any, List, Optional
+
+from reqflow.utils.log import logger
+
+
+def create_model(
+    model_provider: str,
+    model_name: str,
+    *,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    wire_api: str = "",
+    max_tokens: int = 0,
+    temperature: float = 0.0,
+    top_p: float = 0.0,
+    context_window: int = 0,
+    reasoning: str = "",
+    reasoning_effort: str = "",
+    thinking: str = "",
+) -> Any:
+    """Instantiate the configured LLM model.
+
+    Provider instantiation is delegated to the central ``provider_registry``
+    (core classes openai/claude/kimi/azure + every OpenAI-compatible factory in
+    ``PROVIDER_FACTORIES`` are seeded there). This factory only owns the
+    gateway-specific request tuning (thinking mode, reasoning effort, sampling).
+
+    Args:
+        model_provider: Provider slug (e.g. "openai", "zhipuai", "ark").
+        model_name: Model identifier (e.g. "gpt-4o", "glm-4.7-flash").
+        base_url: Optional override for the provider's base URL.
+        api_key: Optional override for the provider's API key.
+        wire_api: ``responses`` selects OpenAI Responses API; empty or
+            ``chat_completions`` uses the provider's default model class.
+        max_tokens: Output token limit (0 = leave model default).
+        temperature: Sampling temperature (0 = leave default).
+        top_p: Nucleus sampling probability (0 = leave default).
+        context_window: Context limit; overrides the catalog auto-detected
+            value. NOT sent to the API — set on the instance for budget /
+            compression / status display only.
+        reasoning: Responses API effort: none|minimal|low|medium|high|xhigh|max.
+        reasoning_effort: passed through as-is (no enum). Ignored for
+            Anthropic-family providers which use a thinking budget instead.
+        thinking: enabled|disabled|auto — Anthropic-family providers use a
+            ``thinking`` dict; others get it via ``extra_body``.
+
+    Returns:
+        A Model instance ready for use by an Agent.
+
+    Raises:
+        ValueError: If the provider is not recognized or tuning is invalid.
+    """
+    _ANTHROPIC_PROVIDERS = {"kimi", "anthropic", "claude"}
+    effective_wire_api = wire_api or "chat_completions"
+    if effective_wire_api not in ("chat_completions", "responses"):
+        raise ValueError("wire_api must be either 'chat_completions' or 'responses'")
+    if wire_api and model_provider != "openai":
+        raise ValueError("wire_api requires model_provider='openai'")
+    if reasoning and effective_wire_api != "responses":
+        raise ValueError("reasoning requires wire_api='responses'")
+    if effective_wire_api == "responses" and reasoning_effort:
+        raise ValueError("Responses API uses reasoning, not reasoning_effort")
+    if reasoning and reasoning not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        raise ValueError(f"Invalid Responses reasoning effort: {reasoning!r}")
+
+    params: dict[str, Any] = {"id": model_name, "timeout": 300}
+    if base_url:
+        params["base_url"] = base_url
+    if api_key:
+        params["api_key"] = api_key
+    if max_tokens:
+        params["max_tokens"] = max_tokens
+    if temperature:
+        params["temperature"] = temperature
+    if top_p:
+        params["top_p"] = top_p
+    if reasoning:
+        params["reasoning"] = reasoning
+
+    # Thinking mode — Anthropic-family gets a dict, others go via extra_body.
+    if thinking and thinking in ("enabled", "disabled", "auto"):
+        if model_provider in _ANTHROPIC_PROVIDERS:
+            params["thinking"] = {"type": thinking, "budget_tokens": 8000}
+        else:
+            params["extra_body"] = {"thinking": {"type": thinking}}
+        logger.info(f"Model thinking mode: {thinking} (provider={model_provider})")
+
+    # Reasoning effort — any string the endpoint accepts. Anthropic-family
+    # skips it (uses thinking budget instead); DeepSeek/OpenAI/o-series
+    # take it as a top-level field; other OpenAI-compatible providers get
+    # it via extra_body.
+    effort = reasoning_effort
+    if effort:
+        if model_provider not in _ANTHROPIC_PROVIDERS:
+            if model_provider in ("deepseek", "openai", "openrouter"):
+                params["reasoning_effort"] = effort
+            else:
+                extra = params.get("extra_body") or {}
+                extra["reasoning_effort"] = effort
+                params["extra_body"] = extra
+            logger.info(f"Reasoning effort: {effort} (provider={model_provider})")
+
+    # Delegate instantiation to the central registry (single source of truth
+    # for the provider dispatch table — avoids drift with a parallel copy).
+    from reqflow.model.providers import create_provider, get_provider_factory, list_providers
+    if get_provider_factory(model_provider) is None:
+        raise ValueError(
+            f"Unknown model_provider '{model_provider}'. "
+            f"Supported providers: {list_providers()}"
+        )
+    if effective_wire_api == "responses":
+        from reqflow.model.openai import OpenAIResponses
+        model = OpenAIResponses(**params)
+    else:
+        model = create_provider(model_provider, **params)
+
+    # context_window is NOT an API param — set on the instance for budget /
+    # compression / status display. Overrides the catalog auto-detected value.
+    if context_window:
+        try:
+            model.context_window = context_window
+        except (AttributeError, TypeError):
+            logger.debug(f"Could not set context_window on {type(model).__name__}")
+
+    return model
+
+
+def _gateway_cron_job_runner(job: Any) -> dict:
+    """Execute a cron job immediately and return its ``_execute_job`` result.
+
+    Called from ``CronTool``'s sync tool entrypoint, which itself runs in a
+    worker thread (see ``Tool.execute``). Bridges back to the gateway's own
+    asyncio event loop with ``run_coroutine_threadsafe`` instead of spinning
+    up a second loop (``asyncio.run``), so the run shares the same
+    AgentService session locks/state as every other request — no cross-loop
+    hazard.
+    """
+    from .. import deps
+    from reqflow.cron.scheduler import _execute_job
+
+    if deps.cron_runner is None or deps.main_loop is None:
+        return {"job_id": job.id, "status": "failed", "error": "Cron runner not ready"}
+    future = asyncio.run_coroutine_threadsafe(
+        _execute_job(job, agent_runner=deps.cron_runner, verbose=False),
+        deps.main_loop,
+    )
+    return future.result()
+
+
+def get_cron_tools(owner: Optional[str] = None) -> List[Any]:
+    """Load the cron tool, wired for real immediate execution.
+
+    Returns a ``CronTool`` (not the bare ``cronjob`` function) with a
+    ``job_runner`` so ``cronjob(action="run", ...)`` actually executes the
+    job now and returns its result — same as the CLI — instead of just
+    marking it due for the next scheduler tick.
+
+    ``owner`` is the signed-in account: create/list/edit stay inside that
+    account's jobs. The CLI omits it (one user on the machine).
+    """
+    try:
+        from reqflow.tools.cron_tool import CronTool
+        logger.debug("Loaded cron tool")
+        return [CronTool(job_runner=_gateway_cron_job_runner, owner=owner)]
+    except Exception as e:
+        logger.warning(f"Failed to load cron tools: {e}")
+        return []
+
+
+def get_cron_instructions() -> str:
+    """Return the system prompt instructions for cron job management."""
+    return """
+# Cron Job Management
+
+You can help users create and manage scheduled tasks. Use the `cronjob` tool:
+
+- `cronjob(action="create", prompt="...", schedule="30 7 * * *")` — Create a cron job
+- `cronjob(action="list")` — List all cron jobs
+- `cronjob(action="pause", job_id="...")` — Pause a job
+- `cronjob(action="resume", job_id="...")` — Resume a paused job
+- `cronjob(action="remove", job_id="...")` — Delete a job
+- `cronjob(action="run", job_id="...")` — Trigger a job immediately
+
+Schedule formats: cron expression ("30 7 * * *"), interval ("30m", "every 2h"), or ISO datetime.
+"""
+
+
+def get_self_manage_tools() -> List[Any]:
+    """Load the self-management tool (same one the CLI gives its agent).
+
+    Lets the web agent inspect its own config.yaml/.env, know its own
+    version, and adjust its own model/tuning — the "self-awareness"
+    capability the CLI has always had. Gated by the same permission_mode
+    tiers as write_file/apply_patch (hidden in "ask" mode, available in
+    "auto"/"allow-all") since it's registered as destructive.
+    """
+    try:
+        from reqflow.tools.self_manage_tool import SelfManageTool
+        logger.debug("Loaded self_manage tool")
+        return [SelfManageTool()]
+    except Exception as e:
+        logger.warning(f"Failed to load self_manage tool: {e}")
+        return []
+
+
+def get_self_manage_instructions() -> str:
+    """Return the system prompt instructions describing the agent's own identity."""
+    return """
+# Self-Awareness
+
+You are ReqFlow, running as a web/API agent inside the ReqFlow Gateway — this
+may be the browser chat UI or one of its bot channels (Feishu/WeCom/WeChat/
+Telegram/Discord/DingTalk/QQ). You have a `self_manage` tool to inspect and
+adjust your own runtime configuration:
+
+- `self_manage(action="show")` — view your own config.yaml profiles, settings
+  (including whether the cron scheduler daemon is enabled, its tick interval,
+  etc.) and .env vars (secrets masked)
+- `self_manage(action="set_config", key="...", value="...")` — edit a config.yaml profile field
+- `self_manage(action="set_env", key="...", value="...")` — set/delete a .env variable
+- `self_manage(action="check_upgrade")` — check for a newer ReqFlow release on PyPI
+- `self_manage(action="install_skill", value="<git url or path>")` — install a skill
+
+Use this when the user asks what model/version you're running, or wants you to
+tune your own settings (e.g. "switch yourself to gpt-4", "raise your max_tokens").
+Model/profile edits take effect on the next agent rebuild, not mid-conversation.
+
+Important: there is no terminal here. Never tell the user to run a CLI-only
+slash command (e.g. `/cron daemon on`, `/model`, `/upgrade`, `/config`) — this
+surface has no command line and the user cannot type them. If something needs
+deployment-level access you don't have (enabling the cron daemon, restarting
+the server process after an upgrade), say so plainly and tell the user to
+contact whoever manages this deployment instead of handing them a command.
+"""

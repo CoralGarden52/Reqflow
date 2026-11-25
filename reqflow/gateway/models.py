@@ -1,0 +1,201 @@
+# -*- coding: utf-8 -*-
+"""
+@author:evelyn(2193436736@qq.com)
+@description: 
+Pydantic request/response models shared across routes.
+"""
+from typing import List, Optional, Literal
+from pydantic import BaseModel, field_validator
+
+from reqflow.utils.string import replace_invalid_utf8
+
+
+def _utf8_text(v: str) -> str:
+    return replace_invalid_utf8(v)
+
+
+class ChatImage(BaseModel):
+    """One pasted/attached image, already read by the browser as base64."""
+    mime: str = "image/png"
+    data: str
+
+
+class ChatRequest(BaseModel):
+    """Chat request payload.
+
+    No ``user_id``: who is talking is decided by the session cookie
+    (``request.state.principal``), never by the body. It used to be a field, and
+    a field naming a user is a field naming somebody else's conversations.
+    """
+    message: str
+    session_id: str = "default"
+    agent_id: str = "main"
+    work_dir: Optional[str] = None
+    goal: str = ""
+    skill: str = ""
+    tool: str = ""
+    approval_mode: str = "auto"
+    images: List[ChatImage] = []
+
+    @field_validator("message", "goal", "skill")
+    @classmethod
+    def _sanitize_utf8(cls, v: str) -> str:
+        return _utf8_text(v)
+
+
+class SteerRequest(BaseModel):
+    """Mid-run interrupt: inject guidance at the next tool-batch boundary.
+
+    Same contract as CLI ``agent.steer()``: accepted only while a run is
+    in flight. ``session_id`` is required; an empty ``message`` is rejected
+    by the agent and comes back as ``accepted: false``.
+    """
+    session_id: str
+    message: str = ""
+
+    @field_validator("message")
+    @classmethod
+    def _sanitize_utf8(cls, v: str) -> str:
+        return _utf8_text(v)
+
+
+class ApprovalDecisionRequest(BaseModel):
+    """Web approval card: allow once, allow similar, deny once, or deny similar."""
+    decision: Literal["allow", "allow_prefix", "deny", "deny_prefix"]
+
+
+class CompactRequest(BaseModel):
+    """Optional extra instructions for ``/compact`` (same as the CLI args)."""
+    instructions: str = ""
+
+
+class ChatResponse(BaseModel):
+    """Chat response payload."""
+    content: str
+    session_id: str
+    user_id: str = "default"
+    tool_calls: int = 0
+
+
+class MemoryRequest(BaseModel):
+    """Replace this account's user-level AGENTS.md (PUT /api/user_agents_md)."""
+    content: str
+
+
+class SendRequest(BaseModel):
+    channel: str
+    channel_id: str
+    message: str
+
+    @field_validator("message")
+    @classmethod
+    def _sanitize_utf8(cls, v: str) -> str:
+        return _utf8_text(v)
+
+
+class CronJobCreateRequest(BaseModel):
+    prompt: str
+    schedule: str
+    name: Optional[str] = None
+    timezone: str = "Asia/Shanghai"
+    deliver: str = "local"
+    timeout_seconds: float = 0.0
+    max_retries: int = 0
+    retry_delay_ms: int = 60000
+    permissions: Optional[dict] = None
+    # When True, the job is triggered once immediately after creation so the
+    # user can verify the prompt/schedule actually work before waiting for
+    # the first scheduled tick.
+    validate_run: bool = False
+
+
+class PolishPromptRequest(BaseModel):
+    draft: str
+
+
+class GoalRequest(BaseModel):
+    objective: str
+    session_id: str = "default"
+    # ``-1`` = unlimited (web default). A positive int is a hard cap.
+    # Turns and wall-clock are not web knobs — CLI ``/goal --turns/--wall`` still has them.
+    token_budget: int = -1
+
+    @field_validator("objective")
+    @classmethod
+    def _sanitize_utf8(cls, v: str) -> str:
+        return _utf8_text(v)
+
+
+class SkillCreateRequest(BaseModel):
+    name: str
+    description: str
+    content: str = ""
+    trigger: Optional[str] = None
+
+
+class SkillUpdateRequest(BaseModel):
+    description: Optional[str] = None
+    content: Optional[str] = None
+    trigger: Optional[str] = None
+
+
+class McpServerRequest(BaseModel):
+    name: str
+    command: Optional[str] = None
+    args: Optional[List[str]] = None
+    url: Optional[str] = None
+    env: Optional[dict] = None
+    headers: Optional[dict] = None
+    timeout: Optional[float] = None
+
+
+class CronJobUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    prompt: Optional[str] = None
+    schedule: Optional[str] = None
+    deliver: Optional[str] = None
+    timeout_seconds: Optional[float] = None
+    max_retries: Optional[int] = None
+    retry_delay_ms: Optional[int] = None
+    permissions: Optional[dict] = None
+
+
+class ModelSwitchRequest(BaseModel):
+    model_provider: str
+    model_name: str
+
+
+class ProfileSwitchRequest(BaseModel):
+    name: str
+
+
+class ProfileUpsertRequest(BaseModel):
+    name: str
+    model_provider: str
+    model_name: str
+    base_url: str = ""
+    api_key: Optional[str] = None
+    wire_api: Optional[str] = None
+    reasoning: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    max_tokens: Optional[int] = None
+    context_window: Optional[int] = None
+    compact_token_limit: Optional[int] = None
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    auxiliary_model: Optional[dict] = None
+    env: Optional[dict] = None
+
+
+class RenameRequest(BaseModel):
+    name: str
+
+
+class BaseDirRequest(BaseModel):
+    base_dir: str
+
+
+class OpenRequest(BaseModel):
+    path: str = ""
+    url: str = ""
+    app: str = "finder"  # "finder" or "terminal"

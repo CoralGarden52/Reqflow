@@ -1,0 +1,67 @@
+# -*- coding: utf-8 -*-
+"""
+@author:evelyn(2193436736@qq.com)
+@description: Agent Web Search Demo
+
+This example demonstrates Agent's web capabilities:
+- Web search for information gathering
+- URL fetching for detailed content
+"""
+import sys
+import os
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from reqflow import Agent, OpenAIChat
+from reqflow.tools.builtin import get_builtin_tools
+
+
+def web_search_demo():
+    """Demo: Web search for information."""
+    print("=" * 60)
+    print("Demo 1: Web Search")
+    print("=" * 60)
+
+    agent = Agent(
+        model=OpenAIChat(id="gpt-4o"),
+        name="WebSearcher",
+        description="An assistant with web search capabilities",
+        instructions=[
+            "You are a helpful assistant.",
+            "Search the web for accurate, up-to-date information.",
+            "Always cite your sources.",
+        ],
+        tools=get_builtin_tools(include_web_search=True, include_fetch_url=True),
+        debug=True,
+    )
+
+    response = agent.run_sync(
+        "Search for the latest news about large language models. "
+        "Provide a brief summary with sources."
+    )
+    print(f"\nResponse:\n{response.content}")
+
+
+def url_fetch_demo():
+    """Demo: Fetch and analyze web content."""
+    print("\n" + "=" * 60)
+    print("Demo 2: URL Content Fetching")
+    print("=" * 60)
+
+    agent = Agent(
+        model=OpenAIChat(id="gpt-4o"),
+        name="ContentFetcher",
+        description="An assistant that can fetch and analyze web content",
+        tools=get_builtin_tools(include_fetch_url=True),
+    )
+
+    response = agent.run_sync(
+        "Fetch the content from https://en.wikipedia.org/wiki/Artificial_intelligence "
+        "and provide a brief summary of the main topics covered."
+    )
+    print(f"\nResponse:\n{response.content}")
+
+
+if __name__ == "__main__":
+    web_search_demo()
+    # url_fetch_demo()  # Uncomment to run

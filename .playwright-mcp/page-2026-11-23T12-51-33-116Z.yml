@@ -1,0 +1,29 @@
+- generic [active] [ref=e1]:
+  - generic [ref=e2]:
+    - complementary [ref=e3]:
+      - generic [ref=e4]:
+        - generic [ref=e7]:
+          - heading "竞品分析智能体" [level=2] [ref=e8]
+          - paragraph [ref=e9]: CompeteAI
+        - navigation "主导航" [ref=e10]:
+          - button "新对话" [ref=e11] [cursor=pointer]
+          - button "智能体协作" [ref=e16] [cursor=pointer]
+      - generic [ref=e22]:
+        - navigation "历史导航" [ref=e23]:
+          - button "演示对话" [ref=e24] [cursor=pointer]
+        - button "管理对话" [ref=e32] [cursor=pointer]
+        - generic "历史会话列表"
+    - main [ref=e33]:
+      - generic [ref=e34]:
+        - heading "AI 驱动的竞品分析 Agent 协作系统" [level=1] [ref=e35]
+        - paragraph [ref=e36]: 多智能体协同收集信息、深度分析竞品、生成结构化洞察与报告，助力更明智的决策。
+        - generic [ref=e37]:
+          - textbox "分析任务输入" [ref=e38]:
+            - /placeholder: 输入目标产品、竞品、行业或分析任务
+          - button "提交" [ref=e39] [cursor=pointer]: ↑
+        - generic [ref=e40]:
+          - textbox "想分析的竞品" [ref=e41]:
+            - /placeholder: 想分析的竞品（可选，逗号/换行分隔）
+          - textbox "竞品分析包含哪些方面" [ref=e42]:
+            - /placeholder: 竞品分析包含哪些方面（可选，逗号/换行分隔）
+  - alert [ref=e43]

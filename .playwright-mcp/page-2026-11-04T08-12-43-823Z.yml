@@ -1,0 +1,19 @@
+- generic [ref=e3]:
+  - generic [ref=e4]:
+    - generic [ref=e5]: rivo✳
+    - generic [ref=e6]:
+      - heading "把想法， 变成下一步。" [level=1] [ref=e7]: 把想法，变成下一步。
+      - paragraph [ref=e8]: 一个理解你的助手，一处安静的工作空间。从对话到行动，让事情持续向前。
+    - generic [ref=e9]: 本地优先 · 由你掌控
+  - generic [ref=e13]:
+    - heading "欢迎回到 Rivo" [level=2] [ref=e18]
+    - paragraph [ref=e19]: 连接你的本地服务，继续对话与任务。
+    - generic [ref=e20]:
+      - text: 本地访问令牌
+      - textbox "本地访问令牌" [ref=e21]:
+        - /placeholder: 粘贴访问令牌
+    - button "进入工作区" [ref=e22] [cursor=pointer]
+    - generic [ref=e26]:
+      - text: 首次启动后，访问令牌保存在
+      - code [ref=e27]: .rivo/access_token
+      - text: 。

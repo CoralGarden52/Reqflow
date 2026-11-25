@@ -1,0 +1,1756 @@
+# -*- coding: utf-8 -*-
+"""
+@author:evelyn(2193436736@qq.com)
+@description: 
+Agent service - wraps the reqflow SDK.
+
+Key design decisions:
+- LRU cache for Agent instances (bounded by settings.agent_max_sessions)
+- Per-session work_dir stored separately from global settings
+- Fail fast on initialization errors (no silent mock mode)
+- cancel_session(session_id) for precise stream cancellation
+- Agent build timeout to guard against SDK hangs
+- Uses DeepAgent (batteries-included) instead of manual Agent + builtin tools
+- Per-session stream lock prevents concurrent streams on the same session
+"""
+import asyncio
+import os
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional, Callable, List, Any, Dict, TYPE_CHECKING
+import inspect
+
+from reqflow.compression.manager import apply_idle_compact
+from reqflow.utils.log import logger
+from reqflow.utils.string import replace_invalid_utf8
+from reqflow import DeepAgent
+from reqflow.agent.config import ToolConfig, WorkspaceMemoryConfig
+from reqflow.run.display import RunDisplayEventKind, classify_run_response
+from reqflow.run.response import AgentCancelledError
+from reqflow.run.config import RunConfig
+from reqflow.run.context import RunSource
+from reqflow.workspace import Workspace
+from reqflow.config.profiles import (
+    apply_global_config,
+    get_setting,
+    get_profile,
+    get_active_profile_name,
+    set_active_profile,
+    provider_api_key_env,
+)
+from reqflow.memory.session_log import SessionLog, iso_timestamp, is_session_unread
+from reqflow.skills import get_skill_registry, load_system_skills
+from reqflow.compression.manager import (
+    compact_token_limit_of,
+    parse_compact_token_limit,
+    working_context_window,
+)
+
+from ..config import settings
+from .media_understanding import media_understanding
+from .model_factory import (
+    create_model, get_cron_tools, get_cron_instructions,
+    get_self_manage_tools, get_self_manage_instructions,
+)
+from reqflow.agent.approvals import (
+    SessionGrants,
+    apply_path_grant_on_agent,
+    make_approve,
+    sync_grants_from_project,
+)
+
+from .response_formatter import extract_metrics, format_tool_call_args, format_tool_result
+from .session_usage import turn_usage_payload, usage_payload
+from . import live_turn
+
+if TYPE_CHECKING:
+    from ..channels.base import InboundMedia
+
+# Timeout in seconds for building a new Agent instance (guards against SDK hangs)
+_AGENT_BUILD_TIMEOUT_S = 30
+
+# Session-id prefix reserved for scheduled (cron) job runs. These sessions are
+# never surfaced by list_sessions() (the chat sidebar) — cron execution
+# history lives in the dedicated TaskRun store (reqflow.cron.jobs), not the
+# chat session log. See AgentService.run_cron().
+CRON_SESSION_PREFIX = "scheduled_"
+
+# Agent cache, run lock, work_dir and approval mode are partitioned by
+# owner. ``session_id`` is client-supplied; a bare key lets one account
+# evict another's cached Agent / lock / live run.
+_OWNER_SEP = "\x1f"
+
+
+def _cache_key_is_pinned(key: str) -> bool:
+    """True when this cache entry has a LiveTurn waiting on an approval."""
+    owner, sep, session_id = key.partition(_OWNER_SEP)
+    if not sep:
+        owner, session_id = settings.default_user_id, key
+    turn = live_turn.active(session_id, owner)
+    return turn is not None and turn.approvals.size > 0
+
+
+async def dispatch_stream_chunk(
+    chunk,
+    on_content: Optional[Callable[[str], Any]] = None,
+    on_tool_call: Optional[Callable[[str, dict], Any]] = None,
+    on_tool_result: Optional[Callable[..., Any]] = None,
+    on_thinking: Optional[Callable[[str], Any]] = None,
+) -> None:
+    """Fan a ``run_stream`` chunk out to the same callbacks chat uses."""
+    if chunk is None:
+        return
+
+    async def _emit(fn, *args):
+        if fn is None:
+            return
+        maybe = fn(*args)
+        if inspect.isawaitable(maybe):
+            await maybe
+
+    display_event = classify_run_response(chunk)
+
+    if display_event.kind == RunDisplayEventKind.TOOL_STARTED:
+        tool_info = chunk.tool_call
+        if tool_info:
+            tool_name = tool_info.tool_name or "unknown"
+            display_args = format_tool_call_args(tool_name, tool_info.tool_args)
+            await _emit(
+                on_tool_call, tool_name, display_args, tool_info.tool_call_id or "",
+            )
+        return
+
+    if display_event.kind == RunDisplayEventKind.TOOL_COMPLETED:
+        if chunk.tool_call and on_tool_result:
+            t_name, result_str, extra = format_tool_result(chunk.tool_call)
+            await _emit(on_tool_result, t_name, result_str, extra)
+        return
+
+    if display_event.kind in (
+        RunDisplayEventKind.METADATA_SKIP,
+        RunDisplayEventKind.TELEMETRY_ONLY,
+    ):
+        return
+
+    if display_event.kind == RunDisplayEventKind.CONTENT_DELTA:
+        if chunk.reasoning_content:
+            await _emit(on_thinking, chunk.reasoning_content)
+        if chunk.content:
+            await _emit(on_content, chunk.content)
+
+
+def goal_event_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Web goal bar: tokens only (empty/unlimited budget shows the running total)."""
+    tokens_used = int(payload.get("tokens_used") or 0)
+    token_budget = payload.get("token_budget")
+    if token_budget is not None:
+        progress = f"tokens {tokens_used:,}/{int(token_budget):,}"
+    else:
+        progress = f"tokens {tokens_used:,}"
+    return {
+        "status": payload.get("status") or "active",
+        "objective": payload.get("objective") or "",
+        "progress": progress,
+        "tokens_used": tokens_used,
+        "token_budget": token_budget,
+        "message": payload.get("message") or "",
+    }
+
+# Web sessions default to "auto" approval mode. Baked in once as a standing
+# agent instruction (not per-message) so it stays in the cache-friendly
+# static prompt zone. Tools are always in schema; the mode only decides
+# whether execute waits for a human.
+_APPROVAL_MODE_INSTRUCTION = (
+    "This session's approval mode can pause a tool call until the user "
+    "confirms it. In \"ask\" mode, file reads (including outside the work "
+    "directory), read-only shell commands (including wrappers such as "
+    "cd && git diff | head), web_search/fetch_url, memory, task/delegate, "
+    "skills, and other builtins run immediately; write_file / apply_patch "
+    "and mutating execute wait for approval. In \"auto\" mode, reads "
+    "(including outside the work directory), in-workspace writes, every "
+    "execute, network tools, and every builtin/skill/third-party tool "
+    "run; only file writes outside the work directory or to sensitive "
+    "paths wait. "
+    "\"allow-all\" never asks. If a tool result is "
+    "\"Tool call denied by user.\", do not retry the same call — tell the "
+    "user what you needed and wait for guidance or a mode change."
+)
+
+
+@dataclass
+class ChatResult:
+    """Chat response from the agent."""
+    content: str
+    tool_calls: int = 0
+    session_id: str = ""
+    user_id: str = ""
+    tools_used: List[str] = field(default_factory=list)
+    reasoning: str = ""
+    metrics: Optional[Dict[str, Any]] = None
+    # User-facing one-liners about how inbound media was handled (non-base
+    # model used, media skipped, …); the channel layer prefixes these to the
+    # reply so IM users see them.
+    media_notes: List[str] = field(default_factory=list)
+    # Session-level /usage snapshot (context breakdown + billed totals).
+    usage: Optional[Dict[str, Any]] = None
+    # This run's CostTracker split (input / cache read / hit / output / cost).
+    turn_usage: Optional[Dict[str, Any]] = None
+
+
+class LRUAgentCache:
+    """Thread-unsafe but asyncio-safe LRU cache for DeepAgent instances."""
+
+    def __init__(self, max_size: int = 50):
+        self._cache: OrderedDict[str, DeepAgent] = OrderedDict()
+        self.max_size = max_size
+
+    def get(self, session_id: str) -> Optional[DeepAgent]:
+        if session_id not in self._cache:
+            return None
+        self._cache.move_to_end(session_id)
+        return self._cache[session_id]
+
+    def put(self, session_id: str, agent: DeepAgent) -> None:
+        if session_id in self._cache:
+            self._cache.move_to_end(session_id)
+            self._cache[session_id] = agent
+            return
+        self._cache[session_id] = agent
+        while len(self._cache) > self.max_size:
+            evicted = False
+            for key in list(self._cache.keys()):
+                if _cache_key_is_pinned(key):
+                    continue
+                del self._cache[key]
+                logger.debug(f"LRU evicted agent for session: {key}")
+                evicted = True
+                break
+            if not evicted:
+                break
+
+    def delete(self, session_id: str) -> bool:
+        if session_id in self._cache:
+            del self._cache[session_id]
+            return True
+        return False
+
+    def clear(self) -> None:
+        self._cache.clear()
+
+    def contains(self, session_id: str) -> bool:
+        """Membership without the LRU touch ``get`` performs.
+
+        Liveness probes (``AgentService.has_cached_session``) must not reorder
+        the cache: a polling caller would otherwise keep whatever it asks about
+        alive and evict the session the user is actually talking to.
+        """
+        return session_id in self._cache
+
+    def keys(self) -> List[str]:
+        return list(self._cache.keys())
+
+    def __len__(self) -> int:
+        return len(self._cache)
+
+
+class AgentService:
+    """Agent service wrapping the reqflow SDK.
+
+    Features:
+    - Workspace config layer (AGENTS.md, MEMORY.md, etc.)
+    - Session history management (per session_id)
+    - LRU-bounded Agent instance cache (evicts on overflow)
+    - Per-session working directory
+    - Per-session run lock (prevents concurrent chat/stream on same session)
+    - Scheduler tool integration
+    """
+
+    def __init__(
+        self,
+        workspace_path: Optional[str] = None,
+        extra_tools: Optional[List[Any]] = None,
+        extra_instructions: Optional[List[str]] = None,
+    ):
+        self.workspace_path = Path(workspace_path or settings.workspace_path).expanduser()
+        self.extra_tools = extra_tools or []
+        self.extra_instructions = extra_instructions or []
+
+        self._cache = LRUAgentCache(max_size=settings.agent_max_sessions)
+        # Per-session work_dir overrides; falls back to settings.base_dir
+        self._session_work_dirs: Dict[str, str] = {}
+        self._session_approval_modes: Dict[str, str] = {}
+        self._session_grants: Dict[str, SessionGrants] = {}
+        # Per-session run locks: prevents concurrent runs (chat or stream) on the same session.
+        # The underlying Agent instance is NOT thread-safe for concurrent reuse.
+        self._session_locks: Dict[str, asyncio.Lock] = {}
+        self._workspace: Optional[Workspace] = None
+        self._initialized = False
+        self._init_lock = asyncio.Lock()
+        # Peer-channel identity for this gateway's own agent sessions
+        # (gateway/services/agent_peers.py), injected at startup by main.py's
+        # lifespan once the channels exist. None means "no peer channel": the
+        # SDK-embedded AgentService and every test build agents without one,
+        # and they simply get no list_agents / send_message.
+        self.agent_peers: Optional[Any] = None
+
+    # ============== Model config (single source of truth: `settings`) ==============
+    # These proxy directly to the gateway's global `settings` singleton instead
+    # of keeping a duplicate copy, so routes only ever need to write to one
+    # place (settings.xxx) and every reader (here, routes/settings.py, etc.)
+    # sees the same value with no risk of drift.
+
+    @property
+    def model_provider(self) -> str:
+        return settings.model_provider
+
+    @model_provider.setter
+    def model_provider(self, value: str) -> None:
+        settings.model_provider = value
+
+    @property
+    def model_name(self) -> str:
+        return settings.model_name
+
+    @model_name.setter
+    def model_name(self, value: str) -> None:
+        settings.model_name = value
+
+    @property
+    def model_base_url(self) -> str:
+        return settings.model_base_url
+
+    @property
+    def model_api_key(self) -> str:
+        return settings.model_api_key
+
+    @property
+    def model_wire_api(self) -> str:
+        return settings.model_wire_api
+
+    @property
+    def model_reasoning(self) -> str:
+        return settings.model_reasoning
+
+    @property
+    def model_reasoning_effort(self) -> str:
+        return settings.model_reasoning_effort
+
+    @property
+    def max_tokens(self) -> int:
+        return settings.max_tokens
+
+    @property
+    def temperature(self) -> float:
+        return settings.temperature
+
+    @property
+    def top_p(self) -> float:
+        return settings.top_p
+
+    @property
+    def context_window(self) -> int:
+        return settings.context_window
+
+    @property
+    def auxiliary_model_provider(self) -> str:
+        return settings.auxiliary_model_provider
+
+    @property
+    def auxiliary_model_name(self) -> str:
+        return settings.auxiliary_model_name
+
+    @property
+    def auxiliary_base_url(self) -> str:
+        return settings.auxiliary_base_url
+
+    @property
+    def auxiliary_api_key(self) -> str:
+        return settings.auxiliary_api_key
+
+    @property
+    def auxiliary_wire_api(self) -> str:
+        return settings.auxiliary_wire_api
+
+    @property
+    def auxiliary_reasoning(self) -> str:
+        return settings.auxiliary_reasoning
+
+    @property
+    def auxiliary_reasoning_effort(self) -> str:
+        return settings.auxiliary_reasoning_effort
+
+    def _build_sibling_model(self, prefix: str) -> Optional[Any]:
+        """Build a sibling (auxiliary) model if a model name is configured.
+
+        Returns None when no sibling name is set — DeepAgent will reuse
+        the main model. The auxiliary model also serves as the task subagent
+        model (CLI unified them).
+        """
+        sibling_name = getattr(self, f"{prefix}_model_name")
+        if not sibling_name:
+            return None
+        provider = getattr(self, f"{prefix}_model_provider") or self.model_provider
+        base_url = getattr(self, f"{prefix}_base_url") or None
+        api_key = getattr(self, f"{prefix}_api_key") or None
+        return create_model(
+            provider,
+            sibling_name,
+            base_url=base_url,
+            api_key=api_key,
+            wire_api=getattr(self, f"{prefix}_wire_api"),
+            reasoning=getattr(self, f"{prefix}_reasoning"),
+            reasoning_effort=getattr(self, f"{prefix}_reasoning_effort"),
+            thinking=settings.model_thinking,
+        )
+
+    # ============== Initialization ==============
+
+    async def _ensure_initialized(self) -> None:
+        """Ensure the workspace is initialized (idempotent, Lock-protected)."""
+        if self._initialized:
+            return
+        async with self._init_lock:
+            if self._initialized:
+                return
+            await asyncio.to_thread(self._do_initialize)
+
+    def _do_initialize(self) -> None:
+        """Initialize the shared Workspace (sync, runs in thread).
+
+        Raises RuntimeError on failure — callers must handle this explicitly.
+        No silent mock mode.
+        """
+        try:
+            self._workspace = Workspace(self.workspace_path)
+            if not self._workspace.exists():
+                self._workspace.initialize()
+                logger.info(f"Workspace initialized at {self.workspace_path}")
+
+            self._initialized = True
+            logger.info("AgentService initialized successfully")
+            logger.info(f"Model: {self.model_provider}/{self.model_name}")
+            logger.info(f"Workspace: {self.workspace_path}")
+
+        except Exception as e:
+            logger.error(
+                f"AgentService initialization failed: {e}\n"
+                f"Check your API key, model provider, and reqflow version."
+            )
+            raise RuntimeError(f"AgentService init failed: {e}") from e
+
+    def _build_agent(self, session_id: str, owner: Optional[str] = None) -> DeepAgent:
+        """Build a new DeepAgent instance (sync, runs in thread).
+
+        DeepAgent auto-includes: builtin tools, skills, agentic prompt,
+        two-layer compression (eviction then LLM summarisation),
+        workspace memory (MEMORY.md index +
+        auto_extract_memory), experience capture (tool
+        errors / user corrections / success patterns), memory tools.
+
+        auxiliary_model / task_model default to the main model (DeepAgent
+        default). Pass REQFLOW_AUXILIARY_* / REQFLOW_TASK_* env vars (or build
+        AgentService with the matching kwargs) to route them to a
+        different provider / model / base_url / api_key.
+
+        Scheduled (cron) jobs are unattended, don't need flagship-model
+        quality, and can run frequently — so when an auxiliary model is
+        configured, cron sessions use it as their *main* model to cut cost.
+        Interactive chat sessions are unaffected.
+        """
+        if session_id.startswith(CRON_SESSION_PREFIX) and self.auxiliary_model_name:
+            model = self._build_sibling_model("auxiliary")
+            auxiliary_model = None
+            task_model = None
+        else:
+            model = create_model(
+                self.model_provider,
+                self.model_name,
+                base_url=self.model_base_url or None,
+                api_key=self.model_api_key or None,
+                wire_api=self.model_wire_api,
+                max_tokens=self.max_tokens,
+                temperature=self.temperature,
+                top_p=self.top_p,
+                context_window=self.context_window,
+                reasoning=self.model_reasoning,
+                reasoning_effort=self.model_reasoning_effort,
+                thinking="enabled",
+            )
+            auxiliary_model = self._build_sibling_model("auxiliary")
+            # The auxiliary model also serves as the task subagent model (CLI
+            # unified them — no separate task_model config anymore).
+            task_model = auxiliary_model
+        # Per-session project dir (set via routes/chat.py::_apply_session_work_dir
+        # from the frontend's session.dir) takes precedence — falls back to the
+        # global settings.base_dir only when the session has none set.
+        work_dir = self.get_session_work_dir(session_id, owner)
+
+        # Extra tools: user-provided + cron + self-management (self-awareness)
+        extra = list(self.extra_tools)
+        cron_tools = get_cron_tools(owner=self._owner(owner))
+        extra.extend(cron_tools)
+        self_manage_tools = get_self_manage_tools()
+        extra.extend(self_manage_tools)
+
+        # Peer messaging: the same list_agents / send_message a CLI session has,
+        # so a line typed in IM ("让三个会话都把改动提交了") reaches this
+        # machine's live CLI sessions instead of an agent that cannot see them.
+        # A cron run is excluded: it builds a throwaway agent that is never
+        # cached, so publishing presence for it would advertise a mailbox that
+        # stops being read the moment the job ends.
+        peer_session = None
+        if self.agent_peers is not None and not session_id.startswith(CRON_SESSION_PREFIX):
+            from reqflow.tools.peer_tool import PeerMessagingTool
+
+            peer_session = self.agent_peers.session_for(session_id, cwd=work_dir)
+            extra.insert(0, PeerMessagingTool(peer_session))
+
+        instructions = list(self.extra_instructions) if self.extra_instructions else None
+        if cron_tools:
+            if instructions is None:
+                instructions = []
+            instructions.append(get_cron_instructions())
+        if self_manage_tools:
+            if instructions is None:
+                instructions = []
+            instructions.append(get_self_manage_instructions())
+        if instructions is None:
+            instructions = []
+        instructions.append(_APPROVAL_MODE_INSTRUCTION)
+
+        permission_mode = self.get_session_approval_mode(session_id, owner)
+        enable_evict = get_setting("enable_evict", True)
+        enable_auto_compact = get_setting("enable_auto_compact", True)
+        profile = get_profile(get_active_profile_name()) or {}
+        compact_token_limit = parse_compact_token_limit(profile.get("compact_token_limit"))
+        if compact_token_limit is None:
+            compact_token_limit = parse_compact_token_limit(
+                get_setting("compact_token_limit", None)
+            )
+        auto_extract = self._auto_extract_for(owner)
+        load_system_skills()
+        agent = DeepAgent(
+            session_id=session_id,
+            model=model,
+            auxiliary_model=auxiliary_model,
+            task_model=task_model,
+            description=(
+                "You are DeepAgent, an AI coding agent served over the ReqFlow "
+                "gateway (web UI and chat channels). You help users with software "
+                "engineering and general tasks through a conversational interface."
+            ),
+            tools=extra if extra else None,
+            workspace=self._workspace,
+            work_dir=work_dir,
+            user_id=self._owner(owner),
+            num_history_turns=settings.num_history_turns,
+            instructions=instructions,
+            debug=settings.debug,
+            # memory, skills, experience capture, workspace memory all on by
+            # DeepAgent default — no explicit overrides needed. ask_user_question
+            # is intentionally OFF: the gateway is headless (web/chat channels)
+            # with no stdin, so the tool would block on a bare input() call.
+            include_ask_user_question=False,
+            permission_mode=permission_mode,
+            sandbox=get_setting("sandbox", "off"),
+            sandbox_network_access=bool(get_setting("sandbox_network_access", False)),
+            tool_config=ToolConfig(
+                auto_load_mcp=True,
+                permission_mode=permission_mode,
+                enable_evict=bool(enable_evict),
+                enable_auto_compact=bool(enable_auto_compact),
+                compact_token_limit=compact_token_limit,
+            ),
+            long_term_memory_config=WorkspaceMemoryConfig(
+                auto_archive=True,
+                auto_extract_memory=auto_extract,
+                extract_every_n_turns=10,
+                extract_min_seconds_between=60,
+                load_workspace_context=True,
+                load_workspace_memory=True,
+                recall_memories=True,
+                recall_sessions=True,
+                track_intents=True,
+                max_memory_entries=5,
+            ),
+        )
+
+        # Lets the Runner drain replies from other sessions between tool
+        # batches (agent.peer_session), exactly as it does in the CLI.
+        agent.peer_session = peer_session
+        agent.approve = self._make_session_approve(session_id, owner)
+        self._restore_path_grants(agent, session_id, owner)
+
+        tool_count = len(agent.tools) if agent.tools else 0
+        logger.info(
+            f"DeepAgent built: {tool_count} tools "
+            f"(extra={len(extra)}, cron={len(cron_tools)}, self_manage={len(self_manage_tools)})"
+        )
+        return agent
+
+    async def _get_agent(self, session_id: str, owner: Optional[str] = None) -> DeepAgent:
+        """Return the cached Agent for a session, creating one if absent.
+
+        Raises RuntimeError if the agent cannot be built (e.g. SDK error).
+        Times out after _AGENT_BUILD_TIMEOUT_S seconds.
+
+        A cached agent is only reused for the owner it was built for. The cache
+        is keyed by ``(owner, session_id)``; ``session_id`` comes from the
+        browser, so a bare key would let one account run against (or evict)
+        another's Agent.
+        """
+        key = self._sk(session_id, owner)
+        agent = self._cache.get(key)
+        if agent is not None and agent.user_id == self._owner(owner):
+            return agent
+
+        try:
+            agent = await asyncio.wait_for(
+                asyncio.to_thread(self._build_agent, session_id, owner),
+                timeout=_AGENT_BUILD_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                f"Agent build timed out after {_AGENT_BUILD_TIMEOUT_S}s "
+                f"for session {session_id}. Check MCP server connectivity."
+            )
+
+        self._cache.put(key, agent)
+        logger.info(f"Agent created for session: {session_id} (cache size: {len(self._cache)})")
+        return agent
+
+    def _get_session_lock(self, session_id: str, owner: Optional[str] = None) -> asyncio.Lock:
+        """Return (or create) the per-session run lock.
+
+        Both chat() and chat_stream() acquire this lock to prevent concurrent
+        runs on the same Agent instance, which is not thread-safe.
+        """
+        key = self._sk(session_id, owner)
+        if key not in self._session_locks:
+            self._session_locks[key] = asyncio.Lock()
+        return self._session_locks[key]
+
+    def has_cached_session(self, session_id: str, owner: Optional[str] = None) -> bool:
+        """Whether a built Agent is still cached for this session.
+
+        ``owner=None`` (peer liveness probe) matches any account holding
+        this session id. Named lookups stay inside that account's partition.
+        """
+        return any(self._cache.contains(k) for k in self._map_keys(session_id, owner))
+
+    def is_session_active(self, session_id: str, owner: Optional[str] = None) -> bool:
+        """Whether a run is in flight on this session (its lock is held)."""
+        for key in self._map_keys(session_id, owner):
+            lock = self._session_locks.get(key)
+            if lock is not None and lock.locked():
+                return True
+        return False
+
+    def _note_peer_turn(self, session_id: str, message: str) -> None:
+        """Publish "what this session is working on" for other sessions to read.
+
+        A CLI peer publishes the line the user typed; this is the same thing for
+        a chat session, and it is what makes a listing on the other side
+        ("working on: 把 gateway 的 peer 工具接上") worth reading. Called after
+        the agent exists, so the session is already registered.
+        """
+        if self.agent_peers is not None:
+            self.agent_peers.note_turn(session_id, message)
+
+    # Default approval mode for web sessions: "auto" — file edits and commands
+    # are allowed (writes restricted to work_dir). "ask" is opt-in via the
+    # approval selector next to the send button. See reqflow.agent.permissions
+    # for the exact semantics of each of the 3 tiers ("ask"/"auto"/"allow-all").
+    _DEFAULT_APPROVAL_MODE = "auto"
+
+    def set_session_approval_mode(
+        self, session_id: str, mode: str, owner: Optional[str] = None,
+    ) -> None:
+        """Persist the selected approval mode for a session.
+
+        If an Agent is already cached for this session, its permission mode
+        is switched in place (no rebuild) via ``Agent.set_permission_mode``.
+        """
+        from reqflow.agent.permissions import PERMISSION_MODES
+
+        normalized = (mode or self._DEFAULT_APPROVAL_MODE).strip().lower()
+        if normalized not in PERMISSION_MODES:
+            normalized = self._DEFAULT_APPROVAL_MODE
+        self._session_approval_modes[self._sk(session_id, owner)] = normalized
+
+        cached_agent = self._cache.get(self._sk(session_id, owner))
+        if cached_agent is not None:
+            cached_agent.set_permission_mode(normalized)
+
+    def get_session_approval_mode(self, session_id: str, owner: Optional[str] = None) -> str:
+        return self._session_approval_modes.get(
+            self._sk(session_id, owner), self._DEFAULT_APPROVAL_MODE,
+        )
+
+    def _grants_for(self, session_id: str, owner: Optional[str] = None) -> SessionGrants:
+        key = self._sk(session_id, owner)
+        grants = self._session_grants.get(key)
+        if grants is None:
+            grants = SessionGrants()
+            self._session_grants[key] = grants
+            sync_grants_from_project(
+                grants,
+                work_dir=self.get_session_work_dir(session_id, owner),
+                user_id=self._owner(owner),
+            )
+        return grants
+
+    def _restore_path_grants(
+        self, agent: DeepAgent, session_id: str, owner: Optional[str] = None,
+    ) -> None:
+        """Re-apply in-session path grants after an Agent rebuild."""
+        grants = self._grants_for(session_id, owner)
+        for path in grants.path_exact:
+            apply_path_grant_on_agent(agent, path, prefix=False)
+        for path in grants.path_prefixes:
+            apply_path_grant_on_agent(agent, path, prefix=True)
+
+    def _make_session_approve(self, session_id: str, owner: Optional[str] = None):
+        """``Agent.approve``: look up the current LiveTurn on every wait.
+
+        No LiveTurn (IM, cron, non-streaming POST /chat) is an immediate deny.
+        Subscriber count is not a gate — a refresh with 0 SSE clients still parks.
+        """
+        owner_id = self._owner(owner)
+
+        def get_registry():
+            turn = live_turn.active(session_id, owner_id)
+            return None if turn is None else turn.approvals
+
+        def publish(pending):
+            turn = live_turn.active(session_id, owner_id)
+            if turn is None:
+                return
+            turn.publish(live_turn.approval_event(pending))
+
+        def apply_path_grant(path: str, prefix: bool) -> None:
+            agent = self._cache.get(self._sk(session_id, owner))
+            if agent is not None:
+                apply_path_grant_on_agent(agent, path, prefix=prefix)
+
+        return make_approve(
+            get_mode=lambda: self.get_session_approval_mode(session_id, owner),
+            get_grants=lambda: self._grants_for(session_id, owner),
+            get_registry=get_registry,
+            get_work_dir=lambda: self.get_session_work_dir(session_id, owner),
+            publish=publish,
+            apply_path_grant=apply_path_grant,
+            get_user_id=lambda: owner_id,
+        )
+
+    def _run_config_for_session(
+        self,
+        session_id: str,
+        source: RunSource,
+        *,
+        stream_intermediate_steps: bool = False,
+    ) -> RunConfig:
+        # Tool permission enforcement lives on the Agent itself now
+        # (tool_config.permission_mode + sandbox_config, kept in sync with
+        # the session's approval mode by set_session_approval_mode above).
+        return RunConfig(stream_intermediate_steps=stream_intermediate_steps, source=source)
+
+
+    # ============== Public API ==============
+
+    async def session_usage(
+        self,
+        session_id: str,
+        owner: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """CLI ``/usage`` for one web session: occupancy + session billing.
+
+        Builds the Agent if it is not cached yet, because the window
+        breakdown is measured from the live prompt (system / skills / tools
+        / history), not from the last SSE ``done`` event.
+        """
+        await self._ensure_initialized()
+        agent = await self._get_agent(session_id, owner)
+        return await usage_payload(agent, model_provider=self.model_provider)
+
+    def get_context_window(
+        self, session_id: Optional[str] = None, owner: Optional[str] = None,
+    ) -> int:
+        """Return the context window size for the model used by a session.
+
+        When ``session_id`` is omitted, returns the context window of an
+        arbitrary cached agent (useful for a general status check before any
+        specific session is known). Falls back to 128000 if no matching
+        agent is cached yet (``context_window`` is a declared field on every
+        Model, defaulting to 128000, so no per-call fallback is needed once
+        an agent exists).
+        """
+        agent = None
+        if session_id is None:
+            keys = self._cache.keys()
+            agent = self._cache.get(keys[0]) if keys else None
+        else:
+            agent = self._cache.get(self._sk(session_id, owner))
+            if agent is None and owner is None:
+                for key in self._map_keys(session_id, None):
+                    agent = self._cache.get(key)
+                    if agent is not None:
+                        break
+        if agent and agent.model:
+            return working_context_window(
+                agent.model.context_window,
+                compact_token_limit_of(agent.tool_config) if agent.tool_config else None,
+            )
+        return 128000
+
+    @staticmethod
+    def _expand_skill_invocation(message: str) -> str:
+        """Turn a ``/skill-trigger [arguments]`` message into the skill prompt.
+
+        The web input box inserts skill references as plain ``/trigger`` text,
+        so without this the model only ever saw the raw slash line. Uses the
+        same renderer as the CLI so both surfaces frame arguments identically.
+        """
+        expanded = get_skill_registry().expand_invocation(message)
+        return expanded if expanded is not None else message
+
+    @staticmethod
+    async def _prepare_run_media(agent: Any, message: str, media: Optional[List["InboundMedia"]]):
+        """Route inbound images/audio/video the same way IM channels do.
+
+        Capable base models get the payload on ``agent.run(images=)`` /
+        ``audio=``. Everything else is described by ``settings.media_model``
+        (Gemini) and appended to the user text.
+        """
+        if not media:
+            return message, None, None, []
+        plan = await media_understanding.prepare(
+            media,
+            base_model_id=agent.model.id or "",
+            base_supports_images=bool(agent.model.supports_images),
+        )
+        if plan.text_parts:
+            message = message + "\n\n" + "\n\n".join(plan.text_parts)
+        return message, (plan.images or None), plan.audio, plan.notes
+
+    async def chat(
+        self,
+        message: str,
+        session_id: str,
+        user_id: str = "default",
+        source: RunSource = RunSource.gateway,
+        media: Optional[List["InboundMedia"]] = None,
+        owner: Optional[str] = None,
+    ) -> ChatResult:
+        """Send a message and return the full response (non-streaming).
+
+        Acquires a per-session lock to prevent concurrent runs on the same
+        Agent instance (which is not thread-safe).
+
+        Args:
+            message: User message
+            session_id: Session identifier
+            user_id: User identifier (for workspace memory isolation)
+            owner: Which ``users/<id>/`` partition this session is stored in.
+                Web routes pass the signed-in account; unset means the machine's
+                own partition (cron, IM channels, the CLI).
+            media: Downloaded inbound media (image/voice/video payloads) from
+                the channel. Images attach to the run when the base model can
+                see them; audio/video attach when the base is Gemini. Anything
+                else is described/transcribed by ``settings.media_model``.
+
+        Returns:
+            ChatResult with content, tool_calls, metrics
+
+        Raises:
+            RuntimeError: If another run is already active on this session.
+        """
+        await self._ensure_initialized()
+
+        lock = self._get_session_lock(session_id, owner)
+        if lock.locked():
+            raise RuntimeError(
+                f"Session '{session_id}' already has an active run. "
+                "Wait for it to complete or cancel it first."
+            )
+
+        async with lock:
+            agent = await self._get_agent(session_id, owner)
+            message = replace_invalid_utf8(message)
+            self._note_peer_turn(session_id, message)
+            message, run_images, run_audio, media_notes = await self._prepare_run_media(
+                agent, message, media,
+            )
+
+            try:
+                if self._workspace:
+                    await asyncio.to_thread(
+                        self._workspace.set_user, self._owner(owner or user_id)
+                    )
+
+                response = await agent.run(
+                    self._expand_skill_invocation(message),
+                    config=self._run_config_for_session(session_id, source),
+                    images=run_images,
+                    audio=run_audio,
+                )
+
+                content = (response.content or "").strip()
+                tools_used: List[str] = []
+                tool_calls = 0
+
+                if response.tools:
+                    tool_calls = len(response.tools)
+                    for tool in response.tools:
+                        if isinstance(tool, dict):
+                            tools_used.append(tool.get("tool_name", tool.get("name", "unknown")))
+                        else:
+                            tools_used.append(str(tool))
+
+                return ChatResult(
+                    content=content,
+                    tool_calls=tool_calls,
+                    session_id=session_id,
+                    user_id=user_id,
+                    tools_used=tools_used,
+                    metrics=extract_metrics(agent),
+                    media_notes=media_notes,
+                    usage=await usage_payload(agent, model_provider=self.model_provider),
+                    turn_usage=turn_usage_payload(agent),
+                )
+
+            except Exception as e:
+                logger.error(f"AgentService.chat error (session={session_id}): {e}")
+                return ChatResult(
+                    content=f"Error: {e}",
+                    tool_calls=0,
+                    session_id=session_id,
+                    user_id=user_id,
+                    media_notes=media_notes,
+                )
+
+    async def run_cron(self, message: str, job_id: str, user_id: str = "default") -> ChatResult:
+        """Run a scheduled job's prompt on a brand-new, independent Agent.
+
+        Unlike chat()/chat_stream(), this never reads from or writes to the
+        interactive-session Agent cache (self._cache): every cron run builds
+        and discards its own Agent, so job run N+1 never inherits any
+        conversation state from run N or from any interactive chat session.
+        The per-job session id keeps run-lock / work_dir / approval-mode
+        bookkeeping scoped to the job (one entry per job, not one per run),
+        but is CRON_SESSION_PREFIX-tagged so it's excluded from
+        list_sessions() (the chat sidebar).
+        """
+        await self._ensure_initialized()
+        session_id = f"{CRON_SESSION_PREFIX}{job_id}"
+
+        lock = self._get_session_lock(session_id, user_id)
+        if lock.locked():
+            raise RuntimeError(f"Job '{job_id}' already has an active run.")
+
+        async with lock:
+            agent = await asyncio.wait_for(
+                asyncio.to_thread(self._build_agent, session_id, user_id),
+                timeout=_AGENT_BUILD_TIMEOUT_S,
+            )
+            try:
+                if self._workspace:
+                    await asyncio.to_thread(self._workspace.set_user, user_id)
+
+                response = await agent.run(
+                    message,
+                    config=self._run_config_for_session(session_id, RunSource.cron),
+                )
+                return ChatResult(
+                    content=(response.content or "").strip(),
+                    tool_calls=len(response.tools) if response.tools else 0,
+                    session_id=session_id,
+                    user_id=user_id,
+                    metrics=extract_metrics(agent),
+                    turn_usage=turn_usage_payload(agent),
+                )
+            except Exception as e:
+                logger.error(f"AgentService.run_cron error (job={job_id}): {e}")
+                return ChatResult(
+                    content=f"Error: {e}",
+                    tool_calls=0,
+                    session_id=session_id,
+                    user_id=user_id,
+                )
+
+    async def run_goal(
+        self,
+        objective: str,
+        session_id: str,
+        user_id: str = "default",
+        owner: Optional[str] = None,
+        token_budget: int = -1,
+        on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        on_content: Optional[Callable[[str], Any]] = None,
+        on_tool_call: Optional[Callable[[str, dict], Any]] = None,
+        on_tool_result: Optional[Callable[..., Any]] = None,
+        on_thinking: Optional[Callable[[str], Any]] = None,
+    ) -> Dict[str, Any]:
+        """Drive a standing-goal loop (Agent.run_goal) for the web UI's ``/goal``.
+
+        Web exposes one knob: ``token_budget`` (``-1`` = unlimited, the default).
+        Turn and wall-clock caps stay off here; CLI ``/goal --turns/--wall`` still
+        has them. ``on_event`` receives a compact status dict after each
+        ``goal.*`` event so the web bar can tick. Content / tool / thinking
+        callbacks match ``chat_stream`` so the UI paints each turn as it happens.
+        Runs on the cached session agent (``isolate=False``), not a clone, so
+        steer / cancel / the next chat turn see the same instance.
+        """
+        await self._ensure_initialized()
+
+        lock = self._get_session_lock(session_id, owner)
+        if lock.locked():
+            raise RuntimeError(
+                f"Session '{session_id}' already has an active run. "
+                "Wait for it to complete or cancel it first."
+            )
+
+        def _cb(event, payload: Dict[str, Any]) -> None:
+            if on_event is None:
+                return
+            data = goal_event_payload(payload)
+            data["event"] = getattr(event, "value", str(event))
+            on_event(data)
+
+        async def _on_chunk(chunk) -> None:
+            await dispatch_stream_chunk(
+                chunk, on_content, on_tool_call, on_tool_result, on_thinking,
+            )
+
+        async with lock:
+            agent = await self._get_agent(session_id, owner)
+            if self._workspace:
+                await asyncio.to_thread(
+                    self._workspace.set_user, self._owner(owner or user_id)
+                )
+            result = await agent.run_goal(
+                objective,
+                token_budget=token_budget,
+                isolate=False,
+                event_callback=_cb if on_event else None,
+                stream_chunks=_on_chunk,
+            )
+            return {
+                "status": result.status,
+                "reason": result.reason,
+                "content": result.response_content,
+                "turns_used": result.turns_used,
+            }
+
+    async def compact_session(
+        self,
+        session_id: str,
+        owner: Optional[str] = None,
+        instructions: str = "",
+    ) -> Dict[str, Any]:
+        """Start a new context window — the web counterpart of CLI ``/compact``.
+
+        Same cut as the CLI: no native summarizer, no LLM summary. A failed
+        compact leaves the transcript unchanged.
+        """
+        await self._ensure_initialized()
+        lock = self._get_session_lock(session_id, owner)
+        if lock.locked():
+            raise RuntimeError(
+                f"Session '{session_id}' already has an active run. "
+                "Wait for it to complete or cancel it first."
+            )
+
+        async with lock:
+            agent = await self._get_agent(session_id, owner)
+            wm = agent.working_memory
+            messages = wm.messages
+            msg_count = len(messages)
+            if msg_count == 0:
+                return {"ok": False, "error": "No messages to compact."}
+
+            # Idle: _run_hooks is cleared after every run, so the agent's own
+            # memory/experience hooks are only reachable through the defaults.
+            hooks = agent._default_run_hooks
+            if hooks is not None:
+                await hooks.on_pre_compact(agent=agent, messages=messages)
+
+            cm = agent.tool_config.compression_manager if agent.tool_config else None
+            if cm is None:
+                return {"ok": False, "error": "No compression manager on this agent; nothing to compact with."}
+            compacted = await apply_idle_compact(agent)
+            if not compacted:
+                return {"ok": False, "error": "New context window failed; conversation left unchanged."}
+
+            if hooks is not None:
+                await hooks.on_post_compact(agent=agent, messages=messages)
+
+            return {
+                "ok": True,
+                "native": False,
+                "window_id": cm.window_id,
+                "messages_before": msg_count,
+                "messages_after": len(messages),
+                "usage": await usage_payload(agent, model_provider=self.model_provider),
+            }
+
+    async def chat_stream(
+        self,
+        message: str,
+        session_id: str,
+        user_id: str = "default",
+        source: RunSource = RunSource.gateway,
+        on_content: Optional[Callable[[str], Any]] = None,
+        on_tool_call: Optional[Callable[[str, dict], Any]] = None,
+        on_tool_result: Optional[Callable[..., Any]] = None,
+        on_thinking: Optional[Callable[[str], Any]] = None,
+        owner: Optional[str] = None,
+        media: Optional[List["InboundMedia"]] = None,
+    ) -> ChatResult:
+        """Send a message and stream the response via callbacks.
+
+        Acquires the per-session run lock to prevent concurrent runs
+        (both chat and chat_stream) on the same Agent instance.
+
+        Args:
+            message: User message
+            session_id: Session identifier
+            user_id: User identifier
+            owner: Which ``users/<id>/`` partition this session is stored in.
+                Web routes pass the signed-in account; unset means the machine's
+                own partition (cron, IM channels, the CLI).
+            on_content: Called with each content delta
+            on_tool_call: Called when a tool call starts (name, args)
+            on_tool_result: Called when a tool call completes (name, result, extra)
+            on_thinking: Called with each reasoning delta
+            media: Pasted/attached images from the web UI (same routing as IM).
+
+        Returns:
+            ChatResult with accumulated content + metrics
+
+        Raises:
+            RuntimeError: If another run is already active on this session.
+        """
+        lock = self._get_session_lock(session_id, owner)
+        if lock.locked():
+            raise RuntimeError(
+                f"Session '{session_id}' already has an active run. "
+                "Wait for it to complete or cancel it first."
+            )
+
+        async with lock:
+            return await self._chat_stream_impl(
+                message, session_id, user_id,
+                source, on_content, on_tool_call, on_tool_result, on_thinking,
+                owner, media,
+            )
+
+    async def _chat_stream_impl(
+        self,
+        message: str,
+        session_id: str,
+        user_id: str,
+        source: RunSource,
+        on_content: Optional[Callable[[str], Any]],
+        on_tool_call: Optional[Callable[[str, dict], Any]],
+        on_tool_result: Optional[Callable[..., Any]],
+        on_thinking: Optional[Callable[[str], Any]],
+        owner: Optional[str],
+        media: Optional[List["InboundMedia"]],
+    ) -> ChatResult:
+        """Internal stream implementation (called under per-session lock)."""
+        await self._ensure_initialized()
+        agent = await self._get_agent(session_id, owner)
+        message = replace_invalid_utf8(message)
+        self._note_peer_turn(session_id, message)
+        message, run_images, run_audio, media_notes = await self._prepare_run_media(
+            agent, message, media,
+        )
+
+        try:
+            if self._workspace:
+                await asyncio.to_thread(
+                    self._workspace.set_user, self._owner(owner or user_id)
+                )
+
+            full_content = ""
+            reasoning_content = ""
+            tools_used: List[str] = []
+            tool_calls = 0
+
+            async for chunk in agent.run_stream(
+                self._expand_skill_invocation(message),
+                config=self._run_config_for_session(
+                    session_id,
+                    source,
+                    stream_intermediate_steps=True,
+                ),
+                images=run_images,
+                audio=run_audio,
+            ):
+                if chunk is None:
+                    continue
+
+                display_event = classify_run_response(chunk)
+                if display_event.kind == RunDisplayEventKind.TOOL_STARTED:
+                    tool_info = chunk.tool_call
+                    if tool_info:
+                        tools_used.append(tool_info.tool_name or "unknown")
+                        tool_calls += 1
+                elif display_event.kind == RunDisplayEventKind.CONTENT_DELTA:
+                    if chunk.reasoning_content:
+                        reasoning_content += chunk.reasoning_content
+                    if chunk.content:
+                        full_content += chunk.content
+
+                await dispatch_stream_chunk(
+                    chunk, on_content, on_tool_call, on_tool_result, on_thinking,
+                )
+
+            return ChatResult(
+                content=full_content.strip(),
+                tool_calls=tool_calls,
+                session_id=session_id,
+                user_id=user_id,
+                tools_used=tools_used,
+                reasoning=reasoning_content,
+                metrics=extract_metrics(agent),
+                media_notes=media_notes,
+                usage=await usage_payload(agent, model_provider=self.model_provider),
+                turn_usage=turn_usage_payload(agent),
+            )
+
+        except (asyncio.CancelledError, AgentCancelledError, KeyboardInterrupt):
+            logger.info(f"AgentService stream cancelled (session={session_id})")
+            raise
+
+        except Exception as e:
+            logger.error(f"AgentService.chat_stream error (session={session_id}): {e}")
+            return ChatResult(
+                content=f"Error: {e}",
+                tool_calls=0,
+                session_id=session_id,
+                user_id=user_id,
+            )
+
+    # ============== Session management ==============
+
+    def list_sessions(self, owner: Optional[str] = None) -> List[Dict[str, Any]]:
+        """List sessions from the persistent SessionLog (single source of truth).
+
+        Returns rich metadata (name/preview/timestamps/work_dir) so the UI can
+        show sessions across restarts, not just the in-memory LRU cache.
+
+        The web sidebar is grouped by project, so this lists **every** project
+        under the owner's ``users/<id>/`` tree — not only ``settings.base_dir``.
+        Listing just the default work dir made a finished chat vanish after
+        opening its trace: navigating remounted the shell, refetched this
+        list, and overwrote the sidebar with a set that did not include it.
+
+        Scheduled (cron) job runs are excluded — they're not interactive chat
+        sessions and shouldn't clutter the sidebar; their execution history
+        is tracked separately via the cron TaskRun store.
+
+        Ordered by creation time (the first request's timestamp, newest
+        first) so the sidebar never reshuffles when a session gets new
+        messages. CLI /resume keeps its own mtime ordering.
+        """
+        uid = self._owner(owner)
+        projects = SessionLog.list_projects(user_id=uid)
+        if not projects:
+            projects = [{
+                "base_dir": self._session_base_dir(str(settings.base_dir), owner),
+                "work_dir": str(settings.base_dir),
+            }]
+        out: List[Dict[str, Any]] = []
+        for project in projects:
+            base_dir = project["base_dir"]
+            work_dir = project.get("work_dir") or ""
+            for s in SessionLog.list_sessions(base_dir=base_dir):
+                sid = s["session_id"]
+                if sid.startswith(CRON_SESSION_PREFIX):
+                    continue
+                preview = SessionLog.session_preview(s["path"])
+                first_user = (preview or {}).get("first_user", "")
+                name = s.get("name") or (first_user[:40] if first_user else "Chat")
+                first_ts = s.get("first_timestamp")
+                if not first_ts and s.get("mtime"):
+                    first_ts = iso_timestamp(s["mtime"])
+                running = (
+                    self.is_session_active(sid, owner=uid)
+                    or live_turn.active(sid, owner=uid) is not None
+                )
+                last_ts = s.get("last_timestamp")
+                last_read_at = s.get("last_read_at")
+                out.append({
+                    "session_id": sid,
+                    "name": name,
+                    "preview": first_user,
+                    "user_count": (preview or {}).get("user_count", 0),
+                    "first_timestamp": first_ts,
+                    "last_timestamp": last_ts,
+                    "last_read_at": last_read_at,
+                    "unread": (not running) and is_session_unread(last_ts, last_read_at),
+                    "size_bytes": s.get("size_bytes", 0),
+                    "archived": bool(s.get("archived")),
+                    "work_dir": s.get("work_dir") or work_dir,
+                    "running": running,
+                })
+        # Same session_id can exist in two project dirs: a 0-byte touch stub
+        # under settings.base_dir plus the real transcript under the session's
+        # work_dir. Keep the one with content so the sidebar title and trace
+        # survive a restart.
+        collapsed: Dict[str, Dict[str, Any]] = {}
+        for row in out:
+            sid = row["session_id"]
+            prev = collapsed.get(sid)
+            if prev is None or int(row.get("size_bytes") or 0) > int(prev.get("size_bytes") or 0):
+                collapsed[sid] = row
+        out = list(collapsed.values())
+        seen = {row["session_id"] for row in out}
+        for turn in live_turn.iter_owner(uid):
+            if turn.session_id.startswith(CRON_SESSION_PREFIX):
+                continue
+            if turn.session_id in seen:
+                continue
+            work = self.get_session_work_dir(turn.session_id, owner=uid)
+            out.append({
+                "session_id": turn.session_id,
+                "name": "Chat",
+                "preview": "",
+                "user_count": 0,
+                "first_timestamp": iso_timestamp(),
+                "last_timestamp": None,
+                "last_read_at": None,
+                "unread": False,
+                "size_bytes": 0,
+                "archived": False,
+                "work_dir": work,
+                "running": not turn.done,
+            })
+        out.sort(key=lambda row: str(row.get("first_timestamp") or ""), reverse=True)
+        return out
+
+    def session_log_for(self, session_id: str, owner: Optional[str] = None) -> SessionLog:
+        """Open the on-disk SessionLog for a session (may not exist yet)."""
+        base_dir, work_dir = self._locate_session(session_id, owner)
+        return SessionLog(session_id=session_id, base_dir=base_dir, work_dir=work_dir or None)
+
+    @staticmethod
+    def _jsonl_has_content(path: Path) -> bool:
+        """True when ``path`` is a real transcript, not a 0-byte touch stub."""
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except OSError:
+            return False
+
+    def _locate_session(self, session_id: str, owner: Optional[str] = None) -> tuple[str, str]:
+        """Find the project directory that actually holds this session's jsonl.
+
+        ``_session_work_dirs`` is process memory. After a gateway restart it is
+        empty, and guessing ``settings.base_dir`` is how View trace 404'd a log
+        that had been written under another project. Search the owner's tree.
+
+        A 0-byte ``.jsonl`` is only the pre-append touch stub. Treating it as
+        a hit under ``settings.base_dir`` hid the real transcript (title
+        became ``Chat``, trace empty) whenever the session's work_dir was a
+        different project.
+        """
+        remembered = self._session_work_dirs.get(self._sk(session_id, owner))
+        if remembered:
+            # Brand-new chats touch an empty file here before the first
+            # append. Do not fall through to settings.base_dir just because
+            # the file is still missing or 0 bytes.
+            return self._session_base_dir(remembered, owner), remembered
+
+        fallback_work = str(settings.base_dir)
+        fallback = self._session_base_dir(fallback_work, owner)
+        hits = [
+            h for h in SessionLog.find_sessions(session_id, user_id=self._owner(owner))
+            if h.get("session_id") == session_id
+        ]
+        contentful = [h for h in hits if (h.get("size_bytes") or 0) > 0]
+        chosen = contentful or hits
+        if chosen:
+            hit = max(chosen, key=lambda h: int(h.get("size_bytes") or 0))
+            work_dir = hit.get("work_dir") or fallback_work
+            if work_dir:
+                self._session_work_dirs[self._sk(session_id, owner)] = work_dir
+            keep = Path(hit["path"])
+            for shadow in hits:
+                path = Path(shadow["path"])
+                if path != keep and not self._jsonl_has_content(path):
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+            return str(hit["base_dir"]), work_dir
+        return fallback, fallback_work
+
+    def has_active_runs(self) -> bool:
+        """Return True if any session currently has an in-flight run.
+
+        Used by profile switch to reject switching mid-run (the agent cache
+        clear would evict an agent whose run is still streaming).
+        """
+        return any(lock.locked() for lock in self._session_locks.values())
+
+    def delete_session(self, session_id: str, owner: Optional[str] = None) -> bool:
+        """Delete a session: cached Agent + persistent SessionLog JSONL + meta.
+
+        Removes the on-disk JSONL and sidecar meta so the session does not
+        reappear after restart (SessionLog is the single source of truth).
+        Returns True if either the cache or the on-disk log existed.
+        """
+        base_dir, _work_dir = self._locate_session(session_id, owner)
+        key = self._sk(session_id, owner)
+        removed = self._cache.delete(key)
+        live_turn.drop(session_id, owner=self._owner(owner))
+        self._session_work_dirs.pop(key, None)
+        self._session_approval_modes.pop(key, None)
+        self._session_grants.pop(key, None)
+        if self.agent_peers is not None:
+            # A deleted session must stop being addressable at once, not on the
+            # peer loop's next liveness sweep: until it is unpublished its name
+            # is still in every other session's list_agents.
+            self.agent_peers.forget(session_id)
+        self._session_locks.pop(key, None)
+        log_existed = False
+        try:
+            log = SessionLog(session_id=session_id, base_dir=base_dir)
+            if log.path.exists():
+                log.path.unlink()
+                log_existed = True
+            meta = log.base_dir / f"{session_id}.meta.json"
+            if meta.exists():
+                meta.unlink()
+        except Exception as e:
+            logger.warning(f"Failed to remove SessionLog for {session_id}: {e}")
+        logger.debug(f"Session deleted: {session_id}")
+        return removed or log_existed
+
+    def rename_session(self, session_id: str, name: str, owner: Optional[str] = None) -> None:
+        """Rename a session by writing the sidecar .meta.json (SessionLog)."""
+        base_dir, _work_dir = self._locate_session(session_id, owner)
+        SessionLog.rename_session(session_id, name, base_dir=base_dir)
+
+    def archive_session(
+        self, session_id: str, archived: bool = True, owner: Optional[str] = None,
+    ) -> None:
+        """Archive/unarchive a session by writing SessionLog sidecar metadata."""
+        base_dir, _work_dir = self._locate_session(session_id, owner)
+        SessionLog.archive_session(session_id, archived=archived, base_dir=base_dir)
+
+    def mark_session_read(self, session_id: str, owner: Optional[str] = None) -> str:
+        """Stamp ``last_read_at`` so the sidebar drops the unread dot."""
+        base_dir, _work_dir = self._locate_session(session_id, owner)
+        return SessionLog.mark_session_read(session_id, base_dir=base_dir)
+
+    def clear_session(self, session_id: str, owner: Optional[str] = None) -> bool:
+        """Alias for delete_session (for compatibility)."""
+        return self.delete_session(session_id, owner)
+
+    def cancel_session(self, session_id: str, owner: Optional[str] = None) -> bool:
+        """Cancel the in-flight run for a specific session.
+
+        Returns True if the session has an agent to cancel, False otherwise.
+        """
+        agent = None
+        for key in self._map_keys(session_id, owner):
+            agent = self._cache.get(key)
+            if agent is not None:
+                break
+        if agent is None:
+            return False
+        try:
+            agent.cancel()
+            logger.debug(f"Cancelled agent for session: {session_id}")
+            return True
+        except Exception as e:
+            logger.warning(f"Failed to cancel session {session_id}: {e}")
+            return False
+
+    def _cached_agent_for_owner(self, session_id: str, owner: Optional[str] = None):
+        """Cached agent for this session, only if it belongs to ``owner``.
+
+        Does not build a new agent: steering a session that is not running
+        (or not this account's) must return False so the caller can queue.
+        """
+        agent = self._cache.get(self._sk(session_id, owner))
+        if agent is None or agent.user_id != self._owner(owner):
+            return None
+        return agent
+
+    def steer_session(self, session_id: str, guidance: str, owner: Optional[str] = None) -> bool:
+        """Inject mid-run guidance (CLI ``agent.steer``) for a web session.
+
+        Returns True when the live run accepted it (delivered at the next
+        tool-batch boundary). False means the caller must queue a fresh turn:
+        no cached agent, wrong owner, or the run ended in the TOCTOU window.
+        """
+        agent = self._cached_agent_for_owner(session_id, owner)
+        if agent is None:
+            return False
+        return bool(agent.steer(guidance))
+
+    def take_undelivered_steer(self, session_id: str, owner: Optional[str] = None) -> List[str]:
+        """Pop steering accepted too late for this run, so the web UI can queue it.
+
+        Same contract as CLI ``promote_late_steer``: a True from ``steer()``
+        during the final inference is parked on the agent and must be taken
+        after the run ends, or it sits forever.
+        """
+        agent = self._cached_agent_for_owner(session_id, owner)
+        if agent is None:
+            return []
+        return [item[0] for item in agent.pop_undelivered_steer()]
+
+    # ============== Work directory ==============
+
+    def set_session_work_dir(
+        self, session_id: str, work_dir: str, owner: Optional[str] = None,
+    ) -> None:
+        """Set the working directory for a specific session.
+
+        Per-session work_dirs override the global settings.base_dir.
+        Does NOT clear other sessions' agents.
+        """
+        self._session_work_dirs[self._sk(session_id, owner)] = work_dir
+
+    def get_session_work_dir(self, session_id: str, owner: Optional[str] = None) -> str:
+        """Get the working directory for a session (falls back to global base_dir)."""
+        return self._session_work_dirs.get(
+            self._sk(session_id, owner), str(settings.base_dir),
+        )
+
+    # ============== Session storage scoping ==============
+
+    def _session_base_dir(self, work_dir: str, owner: Optional[str] = None) -> str:
+        """Resolve the SessionLog storage dir for a given project work_dir.
+
+        Sessions are scoped by project (work_dir) + owner, mirroring exactly how
+        the Agent writes them (see ``SessionLog`` construction in the agent).
+        This is what makes the Web sidebar and the CLI ``/resume`` list a
+        consistent set of sessions for the same project + user.
+        """
+        from reqflow.config.project import project_base_dir
+        return project_base_dir(work_dir, user_id=self._owner(owner))
+
+    @staticmethod
+    def _owner(owner: Optional[str]) -> str:
+        """Which ``users/<id>/`` partition a call reads and writes.
+
+        Unset means the machine's own partition (``settings.default_user_id``).
+        IM channels pass the home account (whoever scanned WeChat, else
+        default) so web / desktop / IM share sessions and memory. Cron jobs
+        carry their own ``user_id``. Only the web surface has accounts, so
+        only its routes pass an owner — and they take it from the session
+        cookie, never from the request body.
+        """
+        return owner or settings.default_user_id
+
+    @classmethod
+    def _sk(cls, session_id: str, owner: Optional[str] = None) -> str:
+        return f"{cls._owner(owner)}{_OWNER_SEP}{session_id}"
+
+    def _map_keys(self, session_id: str, owner: Optional[str] = None) -> List[str]:
+        """Keys in the owner-partitioned maps that refer to ``session_id``.
+
+        A named owner is one key. Peer probes pass ``owner=None`` and match
+        every account that has this id (and a leftover unpartitioned key).
+        """
+        if owner is not None:
+            return [self._sk(session_id, owner)]
+        suffix = f"{_OWNER_SEP}{session_id}"
+        keys = {self._sk(session_id, None)}
+        for k in self._cache.keys():
+            if k == session_id or k.endswith(suffix):
+                keys.add(k)
+        for k in self._session_locks:
+            if k == session_id or k.endswith(suffix):
+                keys.add(k)
+        return list(keys)
+
+    def update_work_dir(self, new_dir: str) -> None:
+        """Update the global work_dir and clear ALL cached agents.
+
+        Called when the user changes the global working directory via the UI.
+        All agents must be rebuilt to pick up the new directory.
+        """
+        self._cache.clear()
+        self._session_work_dirs.clear()
+        logger.info(f"Global work_dir updated to: {new_dir}, all agent instances cleared")
+
+    def _auto_extract_for(self, owner: Optional[str]) -> bool:
+        """Per-account toggle for conversation memory extraction. Default on."""
+        from reqflow.gateway.routes.settings import _clean_prefs, _read_prefs
+        prefs = _clean_prefs(_read_prefs(self._owner(owner)))
+        return bool(prefs.get("auto_extract_memory", True))
+
+    def _switch_workspace_user(self, owner: str) -> Workspace:
+        if self._workspace is None:
+            raise RuntimeError("Workspace is not initialized")
+        self._workspace.set_user(self._owner(owner))
+        return self._workspace
+
+    # ============== User AGENTS.md / MEMORY.md ==============
+
+    async def read_user_agents_md(self, owner: str) -> dict:
+        """Return this account's user-level AGENTS.md for the settings page."""
+        await self._ensure_initialized()
+        ws = await asyncio.to_thread(self._switch_workspace_user, owner)
+        content = await asyncio.to_thread(ws.read_user_agents_md)
+        return {
+            "content": content,
+            "path": str(ws.user_agent_md_path()),
+            "empty_template": Workspace._is_empty_template(content),
+            "user_id": self._owner(owner),
+        }
+
+    async def write_user_agents_md(self, owner: str, content: str) -> dict:
+        """Replace this account's user-level AGENTS.md."""
+        await self._ensure_initialized()
+        ws = await asyncio.to_thread(self._switch_workspace_user, owner)
+        try:
+            await asyncio.to_thread(ws.write_user_agents_md, content)
+        except ValueError as e:
+            raise RuntimeError(str(e)) from e
+        return await self.read_user_agents_md(owner)
+
+    async def read_memory_index(self, owner: str) -> dict:
+        """Return this account's MEMORY.md index entries for the settings page."""
+        await self._ensure_initialized()
+        ws = await asyncio.to_thread(self._switch_workspace_user, owner)
+        entries = await asyncio.to_thread(ws.list_memory_index_entries)
+        return {
+            "auto_extract": self._auto_extract_for(owner),
+            "index_path": str(ws.memory_index_path()),
+            "entries": entries,
+            "user_id": self._owner(owner),
+        }
+
+    async def get_workspace_context(self, user_id: str = "default") -> str:
+        """Retrieve workspace context prompt for a user."""
+        await self._ensure_initialized()
+        if self._workspace and self._workspace.exists():
+            await asyncio.to_thread(self._workspace.set_user, user_id)
+            return await self._workspace.get_context_prompt() or ""
+        return ""
+
+    async def list_users(self) -> List[str]:
+        """List all known users from Workspace."""
+        await self._ensure_initialized()
+        if self._workspace:
+            return await asyncio.to_thread(self._workspace.list_users)
+        return []
+
+    async def get_user_info(self, user_id: str) -> dict:
+        """Get workspace user info."""
+        await self._ensure_initialized()
+        if self._workspace:
+            return await asyncio.to_thread(self._workspace.get_user_info, user_id=user_id)
+        return {"user_id": user_id}
+
+    # ============== Hot reload ==============
+
+    async def reload_profile(self, profile_name: Optional[str] = None) -> None:
+        """Switch to a different config.yaml profile at runtime.
+
+        Reloads main + auxiliary model config from the active profile (or
+        ``profile_name`` if given), projects the profile's api_key/env into
+        os.environ, then clears the agent cache so agents rebuild on next
+        request with the new model.
+        """
+        if profile_name:
+            set_active_profile(profile_name)
+        profile = apply_global_config() or {}
+        aux_profile = profile.get("auxiliary_model") or {}
+        if not isinstance(aux_profile, dict):
+            aux_profile = {}
+
+        # apply_global_config uses setdefault semantics, so switching between
+        # two profiles on the SAME provider would leave the old api_key in
+        # place. Force-overwrite the provider env vars so the new profile's
+        # key actually takes effect for SDK code paths that read the env.
+        new_provider = profile.get("model_provider")
+        new_api_key = profile.get("api_key")
+        if new_provider and new_api_key:
+            os.environ[provider_api_key_env(new_provider)] = new_api_key
+        if aux_profile:
+            aux_provider = aux_profile.get("model_provider")
+            aux_key = aux_profile.get("api_key")
+            if aux_provider and aux_key:
+                os.environ[provider_api_key_env(aux_provider)] = aux_key
+
+        async with self._init_lock:
+            if profile.get("model_provider"):
+                settings.model_provider = profile["model_provider"]
+            if profile.get("model_name"):
+                settings.model_name = profile["model_name"]
+            settings.model_base_url = profile.get("base_url") or settings.model_base_url
+            settings.model_api_key = profile.get("api_key") or settings.model_api_key
+            settings.model_wire_api = profile.get("wire_api") or ""
+            settings.model_reasoning = profile.get("reasoning") or ""
+            settings.model_reasoning_effort = profile.get("reasoning_effort") or ""
+            settings.max_tokens = int(profile.get("max_tokens") or 0)
+            settings.temperature = float(profile.get("temperature") or 0)
+            settings.top_p = float(profile.get("top_p") or 0)
+            settings.context_window = int(profile.get("context_window") or 0)
+            settings.auxiliary_model_provider = aux_profile.get("model_provider") or ""
+            settings.auxiliary_model_name = aux_profile.get("model_name") or ""
+            settings.auxiliary_base_url = aux_profile.get("base_url") or ""
+            settings.auxiliary_api_key = aux_profile.get("api_key") or ""
+            settings.auxiliary_wire_api = aux_profile.get("wire_api") or ""
+            settings.auxiliary_reasoning = aux_profile.get("reasoning") or ""
+            settings.auxiliary_reasoning_effort = aux_profile.get("reasoning_effort") or ""
+            self._initialized = False
+            self._cache.clear()
+            logger.info(
+                f"Profile reloaded: {profile_name or 'active'} -> "
+                f"{self.model_provider}/{self.model_name}"
+            )
+
+    async def _invalidate_cache(self) -> None:
+        """Clear the agent cache so agents rebuild on next request.
+
+        Used when a runtime-only setting changes (model switch, work dir)
+        that does not require re-reading the profile.
+        """
+        async with self._init_lock:
+            self._initialized = False
+            self._cache.clear()
+            logger.info("Agent cache invalidated (will rebuild on next request)")
+
+    async def add_tool(self, tool: Any) -> None:
+        """Dynamically add a tool; clears agent cache to force rebuild."""
+        async with self._init_lock:
+            self.extra_tools.append(tool)
+            self._initialized = False
+            self._cache.clear()
+
+    def add_instruction(self, instruction: str) -> None:
+        """Append an instruction to all existing agents."""
+        self.extra_instructions.append(instruction)
+        for session_id in self._cache.keys():
+            agent = self._cache.get(session_id)
+            if agent:
+                agent.add_instruction(instruction)
+
+    # ============== Properties ==============
+
+    @property
+    def workspace(self) -> Optional[Workspace]:
+        """Shared Workspace instance (synchronous; call after initialization)."""
+        return self._workspace
+
+    @property
+    def agent(self) -> Optional[DeepAgent]:
+        """Deprecated: returns an arbitrary cached DeepAgent.
+
+        Prefer cancel_session(session_id) for targeted cancellation.
+        """
+        sessions = self._cache.keys()
+        if sessions:
+            return self._cache.get(sessions[0])
+        return None

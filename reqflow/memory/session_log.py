@@ -1,0 +1,2132 @@
+# -*- coding: utf-8 -*-
+"""
+@author:evelyn(2193436736@qq.com)
+@description: Append-only JSONL session log with UUID chain and compact boundary.
+
+Mirrors CC's sessionStorage.ts:
+- Entry types use role as type: "user", "assistant", "system", "tool"
+- Each entry has uuid + parent_uuid forming a chain
+- compact_boundary sets parent_uuid=null to break the chain
+- Conversation rows carry session_id, cwd, version, git_branch; event rows
+  omit the three invariants (cwd/version/git_branch) except ``session_meta``
+- timestamp uses ISO string format (CC convention)
+- Default storage: <REQFLOW_PROJECT_DIR>/<cwd-name>/<session_id>.jsonl
+- load() replays from the last compact_boundary
+- provider_checkpoint entries attach opaque same-provider state without changing visible history
+- Large file optimization: only parse bytes after the last boundary
+
+JSONL format (CC-aligned):
+    {"type":"user","uuid":"...","parent_uuid":null,"session_id":"...","cwd":"...","timestamp":"2026-04-02T07:32:26.046Z","version":"1.3.3","git_branch":"main","content":"..."}
+    {"type":"assistant","uuid":"...","parent_uuid":"<prev>","timestamp":"...","content":"...","model":"gpt-4o","usage":{...}}
+    {"type":"compact_boundary","uuid":"...","parent_uuid":null,"timestamp":"...","summary":"..."}
+"""
+import glob
+import hashlib
+import json
+import os
+import shutil
+import time
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Union, runtime_checkable
+from uuid import uuid4
+
+from reqflow.compression.token_budget import (
+    CONTEXT_WINDOW_OPEN,
+    WINDOW_CONTINUATION_MARK,
+)
+from reqflow.utils.log import logger
+from reqflow.utils.tokens import count_text_tokens
+
+if TYPE_CHECKING:
+    from reqflow.model.message import Message
+
+
+@runtime_checkable
+class _ToDict(Protocol):
+    """Object exposing a ``to_dict()`` method (e.g. GoalState)."""
+
+    def to_dict(self) -> Dict[str, Any]:  # pragma: no cover - protocol marker
+        ...
+
+# Large file optimization threshold (5MB, same as CC's SKIP_PRECOMPACT_THRESHOLD)
+_LARGE_FILE_THRESHOLD = 5 * 1024 * 1024
+
+
+def _drop_consumed_window_preamble(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop an idle-/compact placeholder that the next user turn already folded in.
+
+    JSONL is append-only, so the placeholder stays on disk after the next
+    request carries it. Replaying both would be consecutive user roles.
+    """
+    kept: List[Dict[str, Any]] = []
+    n = len(messages)
+    for i, msg in enumerate(messages):
+        content = msg.get("content") or ""
+        nxt = messages[i + 1] if i + 1 < n else None
+        if (
+            nxt is not None
+            and nxt.get("role") == "user"
+            and msg.get("role") == "user"
+            and isinstance(content, str)
+            and content.startswith(CONTEXT_WINDOW_OPEN)
+            and WINDOW_CONTINUATION_MARK in content
+        ):
+            continue
+        kept.append(msg)
+    return kept
+
+# Marker file written once per project directory. ``sanitize_path`` hashes the
+# work_dir into the directory name and cannot be reversed, so without this the
+# only way to learn which project a stored session belongs to is to parse a
+# transcript. ``project.json`` also holds the project-scoped active profile.
+from reqflow.config.project import (
+    ensure_project_work_dir,
+    read_project_file,
+)
+
+
+def _get_default_base_dir(
+    work_dir: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> str:
+    """Get default session storage directory.
+
+    Sessions are scoped by project (work_dir) AND user, so the same project
+    resolves to the same directory regardless of entrypoint (CLI or Web). This
+    is what lets both entrypoints list a consistent set of sessions for a given
+    project + user.
+
+    Path: <REQFLOW_PROJECTS_DIR>/<user_id>/<work_dir-hash>/
+
+    Args:
+        work_dir: Project working directory. Defaults to the process cwd, which
+            is correct for the CLI (cwd == project) but must be passed explicitly
+            for the Web (per-session work_dir differs from the server cwd).
+        user_id: Owner of the sessions. Keeps different users' sessions apart.
+    """
+    from reqflow.config.project import project_base_dir
+
+    return project_base_dir(work_dir or os.getcwd(), user_id=user_id)
+
+
+def iso_timestamp(epoch: Optional[float] = None) -> str:
+    """ISO 8601 with milliseconds (CC convention); now unless ``epoch`` is given.
+
+    ``epoch`` is a ``time.time()`` reading of a moment that has already passed.
+    The streaming loop captures one per phase of a request and writes the rows
+    when the request ends, so the timeline can show what happened when instead
+    of collapsing the whole call into the instant it was persisted.
+    """
+    moment = (
+        datetime.fromtimestamp(epoch, timezone.utc) if epoch is not None
+        else datetime.now(timezone.utc)
+    )
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
+def _parse_iso_timestamp(value: Any) -> Optional[float]:
+    """ISO-8601 string → epoch seconds; None on anything unparseable."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def local_turn_stamp(value: Any) -> str:
+    """A JSONL ``timestamp`` as the user's wall clock, ``YYYY-MM-DD HH:MM``.
+
+    The log stores UTC and the CLI prints local, so rendering the stored text
+    verbatim showed the same turn two ways: ``16:43`` in a tool result or a
+    list, ``00:43`` in the transcript. Every user- or model-facing stamp that
+    comes from a log row must go through here.
+
+    ``Z`` / epoch values are instants and are converted; a naive string is
+    taken as already-local; anything unparseable is returned trimmed rather
+    than dropped, so a legacy row is still legible.
+    """
+    if value is None or value == "":
+        return ""
+    if isinstance(value, (int, float)):
+        if value <= 0:
+            return ""
+        return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M")
+    text = str(value).strip()
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text[:16].replace("T", " ")
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def is_session_unread(last_timestamp: Any, last_read_at: Any) -> bool:
+    """True when the log has a later event than the last time the user opened it.
+
+    Missing either stamp is *not* unread: older sessions have no ``last_read_at``
+    and must not all light up a green dot after upgrade.
+    """
+    last = _parse_iso_timestamp(last_timestamp)
+    read = _parse_iso_timestamp(last_read_at)
+    if last is None or read is None:
+        return False
+    return last > read
+
+
+# ----------------------------------------------------------------------
+# Trajectory equivalence (canonical log vs what was really sent)
+# ----------------------------------------------------------------------
+# The session log is written at the end of a turn by walking
+# ``run_response.messages`` (reqflow/runner/persist.py). Nothing used to
+# guarantee that the rebuilt log projects back to the message sequence the
+# provider actually saw: a regression there is invisible until a later
+# ``/resume`` gets a provider 400 ("messages with role 'tool' must be a
+# response to a preceding message with 'tool_calls'"), which has happened
+# once already. These helpers make that an assertable invariant.
+
+_TRAJECTORY_ROLES = ("user", "assistant", "tool")
+
+
+def _msg_field(message: Any, name: str) -> Any:
+    """Read ``name`` off a message dict OR a ``Message`` object."""
+    if isinstance(message, dict):
+        return message.get(name)
+    return getattr(message, name, None)
+
+
+def _tool_call_ids(tool_calls: Any) -> tuple:
+    """Ids of an assistant message's tool_calls, in call order."""
+    if not isinstance(tool_calls, (list, tuple)):
+        return ()
+    ids = []
+    for tc in tool_calls:
+        if isinstance(tc, dict):
+            ids.append(str(tc.get("id") or ""))
+        else:
+            ids.append(str(getattr(tc, "id", "") or ""))
+    return tuple(ids)
+
+
+def _has_text(message: Any) -> bool:
+    content = _msg_field(message, "content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    return content is not None and content != []
+
+
+def _anthropic_tool_result_ids(message: Any) -> tuple:
+    """Ids answered by an Anthropic-shaped tool answer, in block order.
+
+    Anthropic replies to a tool call with ``role="user"`` carrying
+    ``tool_result`` blocks. Read as a plain user message it looks like the
+    turn simply never answered its ``tool_use``, so the pairing check was
+    blind on the one provider that rejects that shape.
+    """
+    content = _msg_field(message, "content")
+    if _msg_field(message, "role") != "user" or not isinstance(content, list):
+        return ()
+    return tuple(
+        str(block.get("tool_use_id"))
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == "tool_result"
+        and block.get("tool_use_id")
+    )
+
+
+def trajectory_skeleton(messages: List[Any]) -> List[tuple]:
+    """Structure of a message sequence, stripped of everything cosmetic.
+
+    Keeps only what a provider validates and what the historical resume-400
+    bug corrupted: the role order, which assistant carried which tool_call
+    ids, and which tool result answered which id. Content, metrics and
+    timestamps are deliberately ignored — compaction, markers and
+    synthesized messages rewrite content legally.
+
+    An Anthropic ``role="user"`` message of ``tool_result`` blocks is the
+    same step as the OpenAI ``role="tool"`` messages it stands in for: one
+    ``("tool", id)`` per block, so both wire shapes compare equal.
+
+    Two normalisations encode legal log-vs-live differences:
+    - messages with neither text nor tool_calls are dropped (the log does not
+      write an empty assistant, the live list may hold one)
+    - consecutive plain user (or plain assistant) messages collapse into one
+      (the log writes a single ``user`` entry per turn and a single final
+      ``assistant`` entry, the live list may hold several)
+    """
+    items: List[tuple] = []
+    for message in messages or []:
+        role = _msg_field(message, "role")
+        if role not in _TRAJECTORY_ROLES:
+            continue
+        if role == "tool":
+            items.append(("tool", str(_msg_field(message, "tool_call_id") or "")))
+            continue
+        result_ids = _anthropic_tool_result_ids(message)
+        if result_ids:
+            items.extend(("tool", tc_id) for tc_id in result_ids)
+            continue
+        tool_calls = _msg_field(message, "tool_calls")
+        if role == "assistant" and tool_calls:
+            items.append(("assistant_tool_calls", _tool_call_ids(tool_calls)))
+            continue
+        if not _has_text(message):
+            continue
+        items.append((role, ()))
+
+    collapsed: List[tuple] = []
+    for item in items:
+        if collapsed and item == collapsed[-1] and item[0] in ("user", "assistant"):
+            continue
+        collapsed.append(item)
+    return collapsed
+
+
+def _tool_pairing_error(skeleton: List[tuple]) -> Optional[str]:
+    """Describe the first orphaned/mis-ordered tool result, or None."""
+    pending: List[str] = []
+    for idx, item in enumerate(skeleton):
+        kind = item[0]
+        if kind == "assistant_tool_calls":
+            pending = list(item[1])
+        elif kind == "tool":
+            if not pending:
+                return (
+                    f"tool result at index {idx} (tool_call_id={item[1]!r}) is not "
+                    f"preceded by an assistant carrying tool_calls"
+                )
+            if item[1] not in pending:
+                return (
+                    f"tool result at index {idx} (tool_call_id={item[1]!r}) does not "
+                    f"answer the preceding assistant's tool_calls {tuple(pending)!r}"
+                )
+            pending.remove(item[1])
+        else:
+            pending = []
+    return None
+
+
+def _format_skeleton(skeleton: List[tuple]) -> str:
+    parts = []
+    for kind, payload in skeleton:
+        parts.append(f"{kind}{list(payload) if payload else ''}" if payload else kind)
+    return " -> ".join(parts) if parts else "<empty>"
+
+
+def assert_trajectory_equivalent(derived: List[Any], actual: List[Any]) -> Optional[str]:
+    """Compare a log projection against the trajectory really sent to a provider.
+
+    ``derived`` comes from :meth:`SessionLog.derive_messages`, ``actual`` is
+    the live turn (``Message`` objects or dicts). Returns ``None`` when the two
+    are structurally equivalent, otherwise a human-readable description of the
+    first divergence — suitable for a log warning and for a test assertion.
+
+    Equivalence is structural only: same role order, same tool_call ids in the
+    same order, every tool result answering the assistant that requested it.
+    Content is never compared.
+    """
+    derived_skeleton = trajectory_skeleton(derived)
+    actual_skeleton = trajectory_skeleton(actual)
+
+    pairing = _tool_pairing_error(derived_skeleton)
+    if pairing is not None:
+        return (
+            f"log projection is not replayable: {pairing} "
+            f"(log={_format_skeleton(derived_skeleton)})"
+        )
+
+    if derived_skeleton != actual_skeleton:
+        for idx in range(max(len(derived_skeleton), len(actual_skeleton))):
+            left = derived_skeleton[idx] if idx < len(derived_skeleton) else None
+            right = actual_skeleton[idx] if idx < len(actual_skeleton) else None
+            if left != right:
+                return (
+                    f"trajectory diverges at index {idx}: log={left!r} live={right!r} "
+                    f"(log={_format_skeleton(derived_skeleton)} | "
+                    f"live={_format_skeleton(actual_skeleton)})"
+                )
+    return None
+
+
+class SessionLog:
+    """Append-only JSONL session log with UUID chain. Enables session resume.
+
+    Mirrors CC's sessionStorage.ts core design:
+    - Each entry has uuid + parent_uuid forming a linked list
+    - compact_boundary breaks the chain (parent_uuid=null)
+    - Conversation rows stamped with session_id, cwd, version, git_branch;
+      event rows omit cwd/version/git_branch except ``session_meta``
+    - timestamp uses ISO 8601 string format
+    - Default path: <REQFLOW_PROJECTS_DIR>/<cwd-name>/<session_id>.jsonl
+    - Large files: only read bytes after last compact_boundary
+    - load() returns messages ready to inject into WorkingMemory
+    """
+
+    def __init__(
+        self,
+        session_id: str,
+        base_dir: Optional[str] = None,
+        search_index: Optional[Any] = None,
+        work_dir: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ):
+        self.session_id = session_id
+        self.user_id = user_id
+        # base_dir wins when given (explicit override). Otherwise derive it from
+        # the project (work_dir) + user_id so CLI and Web scope sessions the
+        # same way for the same project + user.
+        if base_dir:
+            self.base_dir = Path(base_dir)
+            # An explicit base_dir carries no project identity of its own, so
+            # only stamp the marker when the caller also named the work_dir.
+            project_work_dir = work_dir
+        else:
+            project_work_dir = work_dir or os.getcwd()
+            self.base_dir = Path(
+                _get_default_base_dir(work_dir=project_work_dir, user_id=user_id)
+            )
+        self.path = self.base_dir / f"{session_id}.jsonl"
+        self.meta_path = self.base_dir / f"{session_id}.meta.json"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if project_work_dir:
+            ensure_project_work_dir(self.base_dir, project_work_dir)
+        self._last_uuid: Optional[str] = None
+        # Stamp the session's project, not the process cwd. The gateway serves
+        # many sessions from one process whose cwd is the reqflow checkout;
+        # using getcwd() made every web trace look like git:main …/Codes/reqflow.
+        self._cwd: str = self._stamp_cwd(project_work_dir, self.base_dir)
+        self._version: str = self._get_version()
+        self._git_branch: Optional[str] = self._get_git_branch(self._cwd)
+        # Optional search index for dual-write (FTS5 acceleration).
+        # If set, each append() also writes to the search index.
+        self._search_index = search_index
+        self._search_index_healthy: bool = True
+        # Turn-scoped bookkeeping for in-turn (incremental) persistence: what
+        # the CURRENT turn has already put on disk. The end-of-turn write then
+        # backfills only what is missing instead of writing a second copy.
+        # See ``begin_turn`` and reqflow/runner/persist.py.
+        self._turn_start_uuid: Optional[str] = None
+        self._turn_user_uuid: Optional[str] = None
+        self._turn_written_tool_call_ids: set = set()
+        self._turn_written_tool_call_rounds: set = set()
+        # What ``append_trace_prelude`` last wrote, so the same header is not
+        # repeated on every request of the session.
+        self._trace_prelude_key: Optional[str] = None
+
+    def begin_turn(self) -> None:
+        """Open a turn for incremental writes (resets the per-turn bookkeeping).
+
+        Must be called once per turn, before anything of that turn is appended.
+        Everything written mid-turn is recorded here so the end-of-turn write —
+        which rebuilds the whole turn from ``run_response.messages`` — skips the
+        entries that already reached disk. Without this the two paths would
+        duplicate every tool round and resume would replay each of them twice.
+
+        Also pins where this turn's entries begin (``_turn_start_uuid``), which
+        is what ``derive_messages(since_uuid=...)`` slices on.
+        """
+        self._turn_start_uuid = self._last_uuid
+        self._turn_user_uuid = None
+        self._turn_written_tool_call_ids = set()
+        self._turn_written_tool_call_rounds = set()
+
+    @staticmethod
+    def _get_version() -> str:
+        try:
+            from reqflow.version import __version__
+            return __version__
+        except Exception:
+            return "unknown"
+
+    @staticmethod
+    def _stamp_cwd(work_dir: Optional[str], base_dir: Path) -> str:
+        raw = work_dir
+        if not raw:
+            recorded = read_project_file(base_dir).get("work_dir")
+            if isinstance(recorded, str) and recorded:
+                raw = recorded
+        if raw:
+            return os.path.abspath(os.path.expanduser(raw))
+        return os.getcwd()
+
+    def set_cwd(self, work_dir: str) -> None:
+        """Point later stamps at a new project directory."""
+        self._cwd = os.path.abspath(os.path.expanduser(work_dir))
+        self._git_branch = self._get_git_branch(self._cwd)
+
+    @staticmethod
+    def _get_git_branch(cwd: Optional[str] = None) -> Optional[str]:
+        import subprocess
+        try:
+            result = subprocess.run(
+                ["git", "branch", "--show-current"],
+                cwd=cwd,
+                capture_output=True, text=True, timeout=3,
+            )
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return None
+        branch = result.stdout.strip()
+        return branch if result.returncode == 0 and branch else None
+
+    # ------------------------------------------------------------------
+    # Append operations (write-only, atomic per line)
+    # ------------------------------------------------------------------
+
+    def append(self, role: str, content: str, **meta: Any) -> str:
+        """Append a message entry. Returns the generated uuid.
+
+        Args:
+            role: "user", "assistant", "system", or "tool"
+            content: Message content
+            **meta: Extra fields (tool_name, tool_call_id, is_error, model, usage, etc.)
+        """
+        entry_uuid = str(uuid4())
+        entry = {
+            "type": role,
+            "uuid": entry_uuid,
+            "parent_uuid": self._last_uuid,
+            "session_id": self.session_id,
+            "cwd": self._cwd,
+            "timestamp": iso_timestamp(),
+            "version": self._version,
+            "git_branch": self._git_branch,
+            "content": content,
+            **meta,
+        }
+        self._append(entry)
+        self._last_uuid = entry_uuid
+        self._index_user_row(entry)
+        return entry_uuid
+
+    def append_compact_boundary(
+        self,
+        summary: str,
+        *,
+        model: Optional[str] = None,
+        covered_prefix_hash: Optional[str] = None,
+        window_id: Optional[int] = None,
+    ) -> str:
+        """Mark a compaction boundary. Breaks the UUID chain (parent_uuid=null).
+
+        On resume, all entries before the last boundary are discarded.
+        An empty ``summary`` is a new-window cut (no synthesised summary turn).
+        A non-empty summary is legacy Layer 2 and still replayed as a pair.
+
+        ``model`` and ``covered_prefix_hash`` attach projection lineage data:
+        the boundary records the identity it was compacted under (see
+        ``lineage_key``) plus a hash of the replaced span, so a later resume
+        can distrust a stale summary instead of replaying it blindly.
+        """
+        entry_uuid = str(uuid4())
+        self._append({
+            "type": "compact_boundary",
+            "uuid": entry_uuid,
+            "parent_uuid": None,  # breaks the chain — CC convention
+            "session_id": self.session_id,
+            "cwd": self._cwd,
+            "timestamp": iso_timestamp(),
+            "version": self._version,
+            "git_branch": self._git_branch,
+            "summary": summary,
+            "window_id": window_id,
+            "lineage_key": self.lineage_key(model),
+            "model": model,
+            "covered_prefix_hash": covered_prefix_hash,
+        })
+        self._last_uuid = entry_uuid
+        return entry_uuid
+
+    def lineage_key(self, model: Optional[str] = None) -> str:
+        """Identity of the cached projection boundary: session + cwd + branch + model.
+
+        Deliberately excludes timestamps, message counts and content hashes —
+        those change every turn and would invalidate the projection constantly
+        (Reasonix promptCacheKey, internal/agent/preflight.go:280-287). When any
+        part changes (model switch, branch hop) an old boundary must not be
+        trusted as the conversation summary.
+        """
+        return "|".join(
+            [
+                str(self.session_id or ""),
+                str(self._cwd or ""),
+                str(self._git_branch or ""),
+                str(model or ""),
+            ]
+        )
+
+    def append_post_compact_messages(self, messages: List["Message"]) -> int:
+        """Persist the turn compaction preserved, right after a compact_boundary.
+
+        ``load()`` replays only the entries after the last boundary, and
+        synthesises the summary turn from the boundary itself. So the caller
+        passes the *preserved tail* (never the summary turn, which would then
+        appear twice); without it, ``/compact`` followed by ``/fork`` or
+        ``/resume`` keeps the summary and drops the pending question.
+        System messages are skipped — they are rebuilt when the Agent is created.
+        """
+        written = 0
+        for msg in messages:
+            if msg.role not in ("user", "assistant", "tool"):
+                continue
+            meta: Dict[str, Any] = {}
+            if msg.tool_call_id:
+                meta["tool_call_id"] = msg.tool_call_id
+            if msg.tool_name:
+                meta["tool_name"] = msg.tool_name
+            if msg.tool_args is not None:
+                meta["tool_args"] = msg.tool_args
+            if msg.tool_calls:
+                meta["tool_calls"] = msg.tool_calls
+            if msg.reasoning_content:
+                meta["reasoning_content"] = msg.reasoning_content
+            self.append(
+                msg.role,
+                msg.content if isinstance(msg.content, str) else json.dumps(msg.content, ensure_ascii=False),
+                **meta,
+            )
+            written += 1
+        return written
+
+    def append_provider_checkpoint(self, checkpoint: Dict[str, Any]) -> str:
+        """Persist opaque provider state without changing the visible transcript."""
+        entry_uuid = str(uuid4())
+        self._append({
+            "type": "provider_checkpoint",
+            "uuid": entry_uuid,
+            "parent_uuid": self._last_uuid,
+            "session_id": self.session_id,
+            "cwd": self._cwd,
+            "timestamp": iso_timestamp(),
+            "version": self._version,
+            "git_branch": self._git_branch,
+            "checkpoint": checkpoint,
+        })
+        self._last_uuid = entry_uuid
+        return entry_uuid
+
+    # ------------------------------------------------------------------
+    # Goal entries (standing-goal loop; see reqflow/agent/goals.py)
+    # ------------------------------------------------------------------
+    # ``type="goal"`` entries snapshot the GoalState. They break the
+    # parent_uuid chain (parent_uuid=None) like compact_boundary so they
+    # NEVER show up in load() / _build_messages() (which whitelists only
+    # user/assistant/system/tool).
+
+    def append_goal(self, goal_state: Any) -> str:
+        """Append a goal state snapshot. Returns entry uuid.
+
+        ``goal_state`` may be a ``GoalState`` dataclass or any object with a
+        ``to_dict()`` method.
+        """
+        if isinstance(goal_state, dict):
+            payload = dict(goal_state)
+        elif isinstance(goal_state, _ToDict):
+            payload = goal_state.to_dict()
+        else:
+            raise TypeError(
+                f"append_goal expected GoalState or dict, got {type(goal_state).__name__}"
+            )
+
+        entry_uuid = str(uuid4())
+        self._append({
+            "type": "goal",
+            "uuid": entry_uuid,
+            "parent_uuid": None,  # break chain like compact_boundary
+            "session_id": self.session_id,
+            "cwd": self._cwd,
+            "timestamp": iso_timestamp(),
+            "version": self._version,
+            "git_branch": self._git_branch,
+            "goal": payload,
+        })
+        # Do NOT update _last_uuid — goal entries are out-of-band and must
+        # not interfere with the conversation UUID chain.
+        return entry_uuid
+
+    # ------------------------------------------------------------------
+    # Trace lifecycle events (observability; never replayed into the model)
+    # ------------------------------------------------------------------
+    # ``type="event"`` rows share the JSONL with the conversation. They are
+    # out-of-band like ``goal``: parent_uuid is null, ``_last_uuid`` is not
+    # advanced, ``load()`` never projects them. Resume stays a whitelist of
+    # user/assistant/system/tool; adding a new event name cannot feed the
+    # model. The Trace page derives its timeline from these rows plus
+    # existing ``tool`` / ``compact_boundary`` entries.
+
+    def append_event(self, name: str, *, timestamp: Optional[str] = None, **payload: Any) -> str:
+        """Append a lifecycle event. Returns the entry uuid.
+
+        ``name`` is the event kind (``request_begin``, ``request_end``,
+        ``thinking``, ``text``, ``tool_call``, ``approval_decision``,
+        ``token_usage``). Extra fields are stored on the row as-is.
+
+        ``timestamp`` (``iso_timestamp()``) records a moment that has already
+        passed. A streamed request only knows *afterwards* that reasoning
+        stopped at 1.9s and the reply finished at 4.7s, and stamping both rows
+        with the time they were written collapses the request into one instant —
+        which is what made the Trace timeline draw a single bar over a turn that
+        actually thought, called a tool and then answered. Rows stay in write
+        order; only the clock is corrected.
+
+        ``cwd`` / ``version`` / ``git_branch`` are deliberately NOT stamped
+        here. Events are the bulk of the file (79% of rows in a long session)
+        and these three never vary within one, so repeating them cost ~8% of
+        the log for no reader: ``trace.py`` takes the first occurrence it sees
+        and the conversation rows still carry them. ``session_meta`` records
+        them once, up front, for a log that is all events.
+        """
+        entry_uuid = str(uuid4())
+        entry: Dict[str, Any] = {
+            "type": "event",
+            "name": name,
+            "uuid": entry_uuid,
+            "parent_uuid": None,
+            "session_id": self.session_id,
+            "timestamp": timestamp or iso_timestamp(),
+        }
+        if name == "session_meta":
+            # The one event that must stand alone: a session whose log holds no
+            # conversation rows yet still needs cwd/branch/version for Trace.
+            entry["cwd"] = self._cwd
+            entry["version"] = self._version
+            entry["git_branch"] = self._git_branch
+        entry.update(payload)
+        self._append(entry)
+        return entry_uuid
+
+    def append_trace_prelude(
+        self,
+        *,
+        model: Optional[str],
+        provider: Optional[str],
+        context_window: Optional[int],
+        tools: List[str],
+        system_prompt: str,
+    ) -> bool:
+        """Write the observability header for this session. True if it wrote.
+
+        Three things the timeline cannot reconstruct from the conversation
+        rows: which model answered, which tools it could see, and the exact
+        system prompt it was given. None of them is in ``load()``'s whitelist,
+        so this cannot feed the model — it only makes the Trace page able to
+        answer "what was this run actually configured with".
+
+        Deduplicated by content, not by "once": a session that switches profile
+        or reloads skills mid-flight writes a second header rather than letting
+        the first one describe requests it no longer matches. The key lives on
+        the instance, so a new process (``/resume``, an evicted gateway agent)
+        writes one header of its own — which is correct, since it is a fresh
+        prompt build.
+        """
+        digest = hashlib.sha1(
+            "\u0000".join(
+                [str(model or ""), str(provider or ""), *tools, system_prompt]
+            ).encode("utf-8", "replace")
+        ).hexdigest()
+        if digest == self._trace_prelude_key:
+            return False
+        self._trace_prelude_key = digest
+        self.append_event(
+            "session_meta",
+            model=model,
+            provider=provider,
+            context_window=context_window,
+            tool_count=len(tools),
+            prelude_hash=digest,
+        )
+        self.append_event("tool_list_ready", tools=list(tools), count=len(tools))
+        if system_prompt:
+            self.append_event(
+                "system_prompt",
+                content=system_prompt,
+                tokens=count_text_tokens(system_prompt, model or "gpt-4o"),
+            )
+        return True
+
+    def iter_raw_entries(self):
+        """Yield every JSONL object, skipping blank and corrupt lines."""
+        yield from self._iter_entries()
+
+    def load_goal(self) -> Optional[Dict[str, Any]]:
+        """Read the LAST goal entry's payload, or None.
+
+        Tail-reverse scan: streams the file in chunks from the end and
+        stops at the first ``"type": "goal"`` line. Big-file friendly —
+        a goal-less session pays only one stat() + small tail read.
+        """
+        if not self.path.exists():
+            return None
+
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                file_size = f.tell()
+                chunk_size = 64 * 1024
+                pos = file_size
+                tail = b""
+                while pos > 0:
+                    read_size = min(chunk_size, pos)
+                    pos -= read_size
+                    f.seek(pos)
+                    tail = f.read(read_size) + tail
+                    # Scan tail lines from newest to oldest.
+                    lines = tail.splitlines()
+                    # If we haven't reached SOF, the first line may be partial.
+                    start_idx = 0 if pos == 0 else 1
+                    for line in reversed(lines[start_idx:]):
+                        if b'"type":"goal"' not in line and b'"type": "goal"' not in line:
+                            continue
+                        try:
+                            entry = json.loads(line.decode("utf-8"))
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            continue
+                        if entry.get("type") == "goal":
+                            return entry.get("goal")
+                    # Keep partial first line for next iteration.
+                    if pos > 0 and lines:
+                        tail = lines[0]
+                    else:
+                        tail = b""
+        except OSError as exc:
+            logger.warning("SessionLog.load_goal failed (%s): %s", self.path, exc)
+            return None
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Load / Resume
+    # ------------------------------------------------------------------
+
+    def load_pre_boundary(self) -> List[Dict[str, Any]]:
+        """Canonical transcript entries BEFORE the last compact boundary.
+
+        The pre-boundary bytes were never deleted — ``load()`` merely starts
+        replaying from the last boundary. This is the read path for checking
+        (and rebuilding) the projection: Reasonix's canonical-vs-projection
+        split on top of the single append-only jsonl. Returns all entries when
+        no boundary exists (the whole log is the canonical prefix).
+        """
+        if not self.path.exists():
+            return []
+        entries: List[Dict[str, Any]] = []
+        last_boundary_idx = -1
+        with open(self.path, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                entries.append(entry)
+                if entry.get("type") == "compact_boundary":
+                    last_boundary_idx = len(entries) - 1
+        return entries[:last_boundary_idx] if last_boundary_idx >= 0 else entries
+
+    def _conversation_rows(self) -> List[Dict[str, Any]]:
+        from reqflow.memory.session_search import (
+            drop_shadowed_by_boundary,
+            strip_window_preamble,
+        )
+
+        # Keep compact_boundary in this pass: it is what tells
+        # ``drop_shadowed_by_boundary`` where a preserved tail begins, and the
+        # tail re-logs rows an in-turn flush already wrote. The boundary itself
+        # is not a searchable row and is filtered out below.
+        typed = [
+            e for e in self._iter_entries()
+            if e.get("type", "") in ("user", "assistant", "tool", "tool_audit", "compact_boundary")
+        ]
+        rows: List[Dict[str, Any]] = []
+        for entry in drop_shadowed_by_boundary(typed):
+            if entry.get("type") == "compact_boundary":
+                continue
+            content = entry.get("content", "")
+            if (
+                isinstance(content, str)
+                and content.lstrip().startswith(CONTEXT_WINDOW_OPEN)
+                and not strip_window_preamble(content).strip()
+            ):
+                continue
+            rows.append(entry)
+        return rows
+
+    def search_entries(
+        self,
+        query: str,
+        limit: int = 8,
+        role: str = "",
+    ) -> List[Dict[str, Any]]:
+        """Keyword search over conversation rows, including pre-boundary.
+
+        History retrieval must see what ``load()`` skips. Event / goal /
+        compact_boundary rows are not hits. Empty query returns no keyword
+        hits — use ``list_user_questions`` for the user-question index.
+        """
+        from reqflow.memory.session_search import normalize_role, rank_entries
+
+        q = (query or "").strip()
+        if not q:
+            return []
+        want = normalize_role(role)
+        rows = self._conversation_rows()
+        if want == "tool":
+            rows = [e for e in rows if e.get("type") in ("tool", "tool_audit")]
+        elif want:
+            rows = [e for e in rows if e.get("type") == want]
+        return rank_entries(rows, q, limit=min(20, max(1, int(limit))))
+
+    def find_entries(self, handle: str) -> List[Dict[str, Any]]:
+        """Conversation rows addressed by ``handle``, full text.
+
+        ``handle`` is either a tool-call id (the handle Layer 1 leaves in an
+        evicted-result placeholder) or a uuid prefix. A tool-call id is matched
+        exactly against the raw log and resolves to the earliest row carrying
+        it. That is the row written when the tool ran; a preserved tail
+        re-logged after a compact boundary repeats it, possibly already as an
+        evicted placeholder, and (on the Anthropic wire) as a ``user`` row with
+        no call id at all. The search index drops the original in favour of that
+        copy, so the index cannot be used to resolve a handle. Otherwise every
+        uuid-prefix match is returned so the caller can tell "none" from
+        "ambiguous" instead of this layer picking one.
+        """
+        from reqflow.memory.session_search import _entry_text, strip_window_preamble
+
+        original = next(
+            (
+                e for e in self._iter_entries()
+                if handle
+                and e.get("type") in ("tool", "tool_audit")
+                and e.get("tool_call_id") == handle
+            ),
+            None,
+        )
+        matched = [original] if original is not None else [
+            e for e in self._conversation_rows() if e["uuid"].startswith(handle)
+        ]
+        return [
+            {
+                "uuid": e["uuid"],
+                "type": "tool" if e["type"] == "tool_audit" else e["type"],
+                "timestamp": e.get("timestamp", ""),
+                "content": strip_window_preamble(_entry_text(e)),
+            }
+            for e in matched
+        ]
+
+    def list_user_questions(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """Newest user turns across compact_boundary, preamble skipped."""
+        from reqflow.memory.session_search import list_user_questions
+
+        return list_user_questions(self._conversation_rows(), limit=limit)
+
+    def cache_warmth_hint(
+        self,
+        model: Optional[str] = None,
+        *,
+        ttl_seconds: Optional[float] = None,
+    ) -> str:
+        """Best-effort warm/cold/unknown estimate for the prefix about to resume.
+
+        Reasonix CacheState{Warm,Cold,Unknown} (internal/agent/preflight.go).
+        - ``cold``: a lineage-mismatched boundary forces canonical replay (the
+          long rebuilt prefix was never sent before), or the last write is
+          older than ``ttl_seconds`` (provider cache TTL, e.g. Anthropic's
+          ephemeral 5m, when the caller knows it).
+        - ``warm``: a boundary exists whose lineage still matches (or a legacy
+          boundary with nothing recorded to judge by).
+        - ``unknown``: no compact boundary at all — nothing cached to judge.
+        """
+        if not self.path.exists():
+            return "unknown"
+        boundary: Optional[Dict[str, Any]] = None
+        last_ts: Optional[float] = None
+        with open(self.path, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("type") == "compact_boundary":
+                    boundary = entry
+                ts = _parse_iso_timestamp(entry.get("timestamp"))
+                if ts is not None:
+                    last_ts = ts
+        if boundary is None:
+            return "unknown"
+        if not self._projection_valid(boundary, model):
+            return "cold"
+        if ttl_seconds is not None and last_ts is not None:
+            if time.time() - last_ts > ttl_seconds:
+                return "cold"
+        return "warm"
+
+    def _projection_valid(self, boundary: Optional[Dict[str, Any]], model: Optional[str]) -> bool:
+        """True when the boundary's recorded lineage still matches this session.
+
+        Legacy boundaries without a key stay trusted (no data to judge with);
+        a caller that cannot name its model also cannot disprove the key, so
+        the summary is kept. Only a recorded key that disagrees with the
+        current session/model identity demotes the summary back to canonical.
+        """
+        if not boundary:
+            return True
+        key = boundary.get("lineage_key")
+        if not key or model is None:
+            return True
+        return key == self.lineage_key(model)
+
+    def load(self, resume_at: Optional[str] = None, model: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Replay JSONL log for session resume.
+
+        Args:
+            resume_at: Optional UUID — truncate the conversation at this message
+                       (inclusive). Mirrors CC's --resume-session-at <uuid>.
+                       Messages after this UUID are discarded (forms a fork point).
+            model: Optional model id that will consume the transcript. When the
+                       last compact boundary was written under a different
+                       lineage (model/branch/cwd/session), the stale summary is
+                       skipped and the full canonical transcript replays.
+
+        Returns:
+            List of message dicts with 'role' and 'content' keys.
+        """
+        if not self.path.exists():
+            return []
+
+        file_size = self.path.stat().st_size
+        if file_size > _LARGE_FILE_THRESHOLD and resume_at is None:
+            return self._load_large_file(model=model)
+
+        return self._load_full(resume_at=resume_at, model=model)
+
+    def _load_full(self, resume_at: Optional[str] = None, model: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Load entire file (small files < 5MB), optionally truncated at resume_at."""
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        entries: List[Dict] = []
+        last_boundary_idx = -1
+        last_boundary_summary: Optional[str] = None
+        last_boundary_entry: Optional[Dict] = None
+
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+                entries.append(entry)
+                if entry.get("type") == "compact_boundary":
+                    last_boundary_idx = len(entries) - 1
+                    last_boundary_summary = entry.get("summary", "")
+                    last_boundary_entry = entry
+            except json.JSONDecodeError:
+                continue
+
+        # CC's --resume-session-at: slice(0, target_index + 1)
+        if resume_at is not None:
+            cut_idx = -1
+            for i, e in enumerate(entries):
+                if e.get("uuid") == resume_at:
+                    cut_idx = i
+                    break
+            if cut_idx >= 0:
+                entries = entries[:cut_idx + 1]
+                # Recalculate boundary after truncation
+                last_boundary_idx = -1
+                last_boundary_summary = None
+                last_boundary_entry = None
+                for i, e in enumerate(entries):
+                    if e.get("type") == "compact_boundary":
+                        last_boundary_idx = i
+                        last_boundary_summary = e.get("summary", "")
+                        last_boundary_entry = e
+
+        if entries:
+            self._last_uuid = entries[-1].get("uuid")
+
+        if not self._projection_valid(last_boundary_entry, model):
+            logger.warning(
+                "Compact boundary lineage mismatch for session %s — replaying "
+                "canonical transcript instead of the stale summary",
+                self.session_id,
+            )
+            return self._build_messages(entries, -1, None)
+
+        return self._build_messages(entries, last_boundary_idx, last_boundary_summary)
+
+    def _load_large_file(self, model: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Large file optimization: only parse lines after the last compact_boundary."""
+        last_boundary_offset = -1
+        last_boundary_summary: Optional[str] = None
+        last_boundary_entry: Optional[Dict] = None
+
+        with open(self.path, "r", encoding="utf-8") as f:
+            while True:
+                offset = f.tell()
+                line = f.readline()
+                if not line:
+                    break
+                if '"compact_boundary"' in line:
+                    try:
+                        entry = json.loads(line)
+                        if entry.get("type") == "compact_boundary":
+                            last_boundary_offset = offset
+                            last_boundary_summary = entry.get("summary", "")
+                            last_boundary_entry = entry
+                    except json.JSONDecodeError:
+                        pass
+
+        if not self._projection_valid(last_boundary_entry, model):
+            logger.warning(
+                "Compact boundary lineage mismatch for session %s — replaying "
+                "canonical transcript instead of the stale summary",
+                self.session_id,
+            )
+            return self._load_full(model=model)
+
+        entries: List[Dict] = []
+        with open(self.path, "r", encoding="utf-8") as f:
+            if last_boundary_offset >= 0:
+                f.seek(last_boundary_offset)
+                f.readline()  # skip the boundary line itself
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                    entries.append(entry)
+                except json.JSONDecodeError:
+                    continue
+
+        if entries:
+            self._last_uuid = entries[-1].get("uuid")
+
+        return self._build_messages(entries, -1, last_boundary_summary)
+
+    def _build_messages(
+        self,
+        entries: List[Dict],
+        last_boundary_idx: int,
+        last_boundary_summary: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        """Build message list from parsed entries."""
+        messages: List[Dict[str, Any]] = []
+
+        # Empty summary is a new-window cut: the post-boundary tail already
+        # carries <context_window> / notes. Do not synthesise a fake summary
+        # turn (legacy Layer 2 used a non-empty summary here).
+        if last_boundary_summary:
+            messages.append({
+                "role": "user",
+                "content": f"[Resumed session — previous context summary]\n\n{last_boundary_summary}",
+            })
+            messages.append({
+                "role": "assistant",
+                "content": "Understood. I have the conversation context. Continuing.",
+            })
+
+        replay_fields = (
+            "tool_call_id",
+            "tool_calls",
+            "tool_name",
+            "tool_args",
+            "tool_call_error",
+            "reasoning_content",
+            "finish_reason",
+            "provider_data",
+            "provider_checkpoint",
+            "metrics",
+            "model",
+            "usage",
+            "automated",
+        )
+        start_from = last_boundary_idx + 1 if last_boundary_idx >= 0 else 0
+        for entry in entries[start_from:]:
+            entry_type = entry.get("type", "")
+            if entry_type in ("user", "assistant", "system", "tool"):
+                msg = {
+                    "role": entry_type,
+                    "content": entry.get("content", ""),
+                }
+                for key in replay_fields:
+                    if key in entry and entry[key] is not None:
+                        msg[key] = entry[key]
+                if entry_type == "tool":
+                    msg["tool_call_error"] = bool(
+                        entry.get("is_error", entry.get("tool_call_error", False))
+                    )
+                messages.append(msg)
+            elif entry_type == "provider_checkpoint" and messages:
+                checkpoint = entry.get("checkpoint")
+                if isinstance(checkpoint, dict):
+                    messages[-1]["provider_checkpoint"] = checkpoint
+
+        messages = _drop_consumed_window_preamble(messages)
+        logger.debug(
+            f"SessionLog.load({self.session_id}): "
+            f"{len(entries)} post-boundary entries, "
+            f"resumed with {len(messages)} messages"
+        )
+        return messages
+
+    # ------------------------------------------------------------------
+    # Derive (projection used for the trajectory invariant)
+    # ------------------------------------------------------------------
+
+    def _iter_entries(self):
+        """Yield parsed entries in file order, skipping unparseable lines."""
+        if not self.path.exists():
+            return
+        with open(self.path, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+    def _derived_count_after(self, since_uuid: str) -> Optional[int]:
+        """How many projected messages come from entries after ``since_uuid``.
+
+        ``None`` when the uuid is not in the log (caller keeps the whole
+        projection). A compact boundary resets the count: ``load()`` replays
+        only what follows the last boundary, so the tail can never start
+        earlier than that. The two synthesized summary messages are never part
+        of the tail — they stand for the *replaced* span, not for anything
+        appended after ``since_uuid``.
+        """
+        count = 0
+        seen = False
+        found = False
+        for entry in self._iter_entries():
+            entry_type = entry.get("type", "")
+            if entry_type == "compact_boundary":
+                count = 0
+                continue
+            if seen and entry_type in ("user", "assistant", "system", "tool"):
+                count += 1
+            if entry.get("uuid") == since_uuid:
+                seen = True
+                found = True
+        return count if found else None
+
+    def derive_messages(
+        self,
+        *,
+        model: Optional[str] = None,
+        since_uuid: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Project the log into the message sequence a resume would replay.
+
+        Thin wrapper over :meth:`load` — same boundary and lineage rules, no
+        second parser — plus an optional tail slice. ``since_uuid`` keeps only
+        the messages derived from entries appended *after* that uuid, which is
+        how a caller isolates the turn it has just written (see
+        ``assert_trajectory_equivalent``). ``load()``'s ``_last_uuid`` side
+        effect is undone, so deriving never perturbs the append chain.
+        """
+        saved_last_uuid = self._last_uuid
+        try:
+            messages = self.load(model=model)
+        finally:
+            self._last_uuid = saved_last_uuid
+        if since_uuid is None:
+            return messages
+        count = self._derived_count_after(since_uuid)
+        if count is None:
+            return messages
+        return messages[-count:] if count > 0 else []
+
+    def seal_incomplete_turn(self) -> Optional[str]:
+        """Close a turn whose process died mid-write, so resume stays replayable.
+
+        In-process endings persist their own interrupted turn (cancel, error —
+        ``reqflow/runner/persist.py`` ``_persist_incomplete_turn``). A SIGKILL /
+        OOM kill / power loss cannot: with in-turn writes the log then ends on a
+        user question or a tool result, i.e. a turn with no assistant reply.
+        Replaying that shape puts two consecutive user-role turns on the wire
+        once tool artifacts are stripped, which strict providers reject.
+
+        Appends one assistant entry so every turn in the log ends with an
+        assistant message again. Append-only (history is never rewritten) and
+        idempotent: a log already ending in assistant text is left untouched.
+
+        Returns the uuid of the sealing entry, or ``None`` if nothing needed it.
+        """
+        if not self.path.exists():
+            return None
+        last_replayable: Optional[Dict[str, Any]] = None
+        tail_uuid: Optional[str] = None
+        for entry in self._iter_entries():
+            entry_type = entry.get("type", "")
+            if entry_type in ("goal", "event"):
+                # Out-of-band: deliberately outside the conversation chain.
+                continue
+            tail_uuid = entry.get("uuid") or tail_uuid
+            if entry_type == "compact_boundary":
+                last_replayable = None
+                continue
+            if entry_type in ("user", "assistant", "tool", "tool_audit"):
+                last_replayable = entry
+        if last_replayable is None:
+            return None
+        if last_replayable.get("type") == "assistant" and not last_replayable.get("tool_calls"):
+            return None
+        if self._last_uuid is None:
+            # Keep the uuid chain intact: a fresh SessionLog opened for resume
+            # has not read the file yet, and parent_uuid=None is the boundary
+            # convention, not "first entry of a turn".
+            self._last_uuid = tail_uuid
+        sealed_uuid = self.append(
+            "assistant",
+            "[Session ended before the assistant replied]",
+            finish_reason="interrupted",
+        )
+        logger.warning(
+            "SessionLog %s ended mid-turn (last entry type=%s); sealed it so the "
+            "replay stays valid",
+            self.session_id,
+            last_replayable.get("type"),
+        )
+        return sealed_uuid
+
+    # ------------------------------------------------------------------
+    # Trajectory metrics (read what the writer already records)
+    # ------------------------------------------------------------------
+
+    def trajectory_stats(self) -> Dict[str, Any]:
+        """Aggregate the trajectory this log recorded, over the whole file.
+
+        Every number comes from a field the writer really puts on disk, checked
+        against live transcripts before this was written:
+
+        - turn / step counts from the entry types
+        - ``tool_name`` for the per-tool distribution (persist.py)
+        - ``is_error`` on tool entries — the on-disk name; ``_build_messages``
+          reads it back as ``tool_call_error``, and both spellings are accepted
+          here because ``append_post_compact_messages`` replays the latter
+        - ``metrics.input_tokens`` / ``output_tokens`` / ``total_tokens``
+        - ``metrics.prompt_tokens_details.cached_tokens`` and
+          ``cache_read_tokens`` (provider-dependent: OpenAI-compatible writes
+          the first, Anthropic-style the second) plus
+          ``metrics.completion_tokens_details.reasoning_tokens``
+        - ``cache_write_tokens``: the one-time cost of PUTTING a prefix in the
+          cache, which Anthropic bills as a third rate separate from both a
+          miss and a hit (write > uncached input > hit). Kept apart from the
+          two hit counters above on purpose — folding a write into a hit rate
+          would report cache spend as cache savings. Read from
+          ``prompt_tokens_details.cache_creation_tokens``, falling back to
+          ``cache_write_tokens``: the same two spellings, and the same
+          preference order, that ``split_prompt_usage`` and
+          ``reqflow/model/base.py`` already treat as aliases.
+        - ``compact_boundary`` entries for the compaction count
+
+        Nothing is estimated or inferred. A metric a log carries no data for
+        stays 0, which is a truthful "not recorded", not a guess.
+        """
+        stats: Dict[str, Any] = {
+            "entries": 0,
+            "turns": 0,
+            "assistant_messages": 0,
+            "tool_call_rounds": 0,
+            "tool_calls": 0,
+            "tool_audit_entries": 0,
+            "tool_errors": 0,
+            "tool_error_rate": 0.0,
+            "tools_by_name": {},
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "cached_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "reasoning_tokens": 0,
+            "compactions": 0,
+        }
+        tools_by_name: Dict[str, int] = {}
+        for entry in self._iter_entries():
+            entry_type = entry.get("type", "")
+            stats["entries"] += 1
+            if entry_type == "compact_boundary":
+                stats["compactions"] += 1
+            elif entry_type == "user":
+                stats["turns"] += 1
+            elif entry_type == "assistant":
+                stats["assistant_messages"] += 1
+                if entry.get("tool_calls"):
+                    stats["tool_call_rounds"] += 1
+            elif entry_type in ("tool", "tool_audit"):
+                if entry_type == "tool":
+                    stats["tool_calls"] += 1
+                else:
+                    stats["tool_audit_entries"] += 1
+                if entry.get("is_error", entry.get("tool_call_error", False)):
+                    stats["tool_errors"] += 1
+                name = entry.get("tool_name") or "unknown"
+                tools_by_name[name] = tools_by_name.get(name, 0) + 1
+
+            metrics = entry.get("metrics")
+            if not isinstance(metrics, dict):
+                continue
+            for key in ("input_tokens", "output_tokens", "total_tokens"):
+                value = metrics.get(key)
+                if isinstance(value, (int, float)):
+                    stats[key] += int(value)
+            prompt_details = metrics.get("prompt_tokens_details")
+            if isinstance(prompt_details, dict):
+                for key in ("cached_tokens", "cache_read_tokens"):
+                    value = prompt_details.get(key)
+                    if isinstance(value, (int, float)):
+                        stats[key] += int(value)
+                # Aliases for one quantity, so take the first present rather
+                # than summing: a provider emitting both would double-bill.
+                write = prompt_details.get("cache_creation_tokens")
+                if not isinstance(write, (int, float)):
+                    write = prompt_details.get("cache_write_tokens")
+                if isinstance(write, (int, float)):
+                    stats["cache_write_tokens"] += int(write)
+            completion_details = metrics.get("completion_tokens_details")
+            if isinstance(completion_details, dict):
+                value = completion_details.get("reasoning_tokens")
+                if isinstance(value, (int, float)):
+                    stats["reasoning_tokens"] += int(value)
+
+        executed_tools = stats["tool_calls"] + stats["tool_audit_entries"]
+        if executed_tools:
+            stats["tool_error_rate"] = round(stats["tool_errors"] / executed_tools, 4)
+        stats["tools_by_name"] = dict(sorted(tools_by_name.items()))
+        return stats
+
+    # ------------------------------------------------------------------
+    # Session listing (for /resume command)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _session_entry(cls, path: Path, work_dir: Optional[str]) -> Dict[str, Any]:
+        """Build one listing row for a session transcript."""
+        stat = path.stat()
+        first_timestamp = None
+        last_timestamp = None
+        try:
+            with open(path, "rb") as fh:
+                head = fh.readline().decode("utf-8", errors="replace")
+                if head.strip():
+                    first_timestamp = json.loads(head).get("timestamp")
+                fh.seek(max(0, stat.st_size - 4096))
+                tail = fh.read().decode("utf-8", errors="replace")
+                lines = tail.strip().splitlines()
+                if lines:
+                    last_timestamp = json.loads(lines[-1]).get("timestamp")
+        except Exception:
+            pass
+
+        meta_path = path.parent / f"{path.stem}.meta.json"
+        meta = cls._read_meta(meta_path)
+        return {
+            "session_id": path.stem,
+            "path": str(path),
+            "base_dir": str(path.parent),
+            "work_dir": work_dir,
+            "size_bytes": stat.st_size,
+            "mtime": stat.st_mtime,
+            "first_timestamp": first_timestamp,
+            "last_timestamp": last_timestamp,
+            "name": cls._meta_name(meta),
+            "archived": cls._meta_archived(meta),
+            "profile_name": cls._meta_profile_name(meta),
+            "profile_source": cls._meta_profile_source(meta),
+            "last_read_at": cls._meta_last_read_at(meta),
+            "cli": cls._meta_cli(meta),
+        }
+
+    @classmethod
+    def list_sessions(
+        cls,
+        base_dir: Optional[str] = None,
+        work_dir: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List all available sessions for resume.
+
+        When ``base_dir`` is not given, sessions are scoped by project
+        (``work_dir``) + ``user_id`` so CLI and Web list a consistent set for
+        the same project + user.
+
+        Returns list of dicts sorted by mtime descending (most recent first).
+        """
+        base = (
+            Path(base_dir) if base_dir
+            else Path(_get_default_base_dir(work_dir=work_dir, user_id=user_id))
+        )
+        if not base.exists():
+            return []
+
+        project_dir = work_dir or cls.project_work_dir(base)
+        return [
+            cls._session_entry(f, project_dir)
+            for f in sorted(base.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        ]
+
+    # ------------------------------------------------------------------
+    # Cross-project lookup (resuming a session started in another directory)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def project_work_dir(cls, base_dir: Any) -> Optional[str]:
+        """Return the work_dir a project directory belongs to, or ``None``.
+
+        Reads ``project.json`` written by :func:`ensure_project_work_dir`.
+        Directories created before that file existed fall back to the ``cwd``
+        stamped on the first entry of the newest transcript.
+        """
+        base = Path(base_dir)
+        recorded = read_project_file(base).get("work_dir")
+        if isinstance(recorded, str) and recorded:
+            return recorded
+        try:
+            transcripts = sorted(
+                base.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True
+            )
+        except OSError:
+            return None
+        for f in transcripts:
+            try:
+                with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if not line.strip():
+                            continue
+                        cwd = json.loads(line).get("cwd")
+                        if isinstance(cwd, str) and cwd:
+                            return cwd
+                        break
+            except (OSError, json.JSONDecodeError):
+                continue
+        return None
+
+    @classmethod
+    def list_projects(cls, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """List every project directory holding sessions for ``user_id``."""
+        from reqflow.config.project import projects_root
+
+        root = Path(projects_root(user_id))
+        if not root.is_dir():
+            return []
+        projects = []
+        for d in root.iterdir():
+            if not d.is_dir():
+                continue
+            projects.append({"base_dir": str(d), "work_dir": cls.project_work_dir(d)})
+        return projects
+
+    @classmethod
+    def find_sessions(
+        cls,
+        needle: str,
+        user_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Find sessions whose id starts with ``needle`` across all projects.
+
+        This is what makes a session resumable from a directory other than the
+        one it was started in. Results are newest-first and carry the
+        ``work_dir`` of the project they live in so the caller can offer to
+        switch to it.
+        """
+        from reqflow.config.project import projects_root
+
+        needle = (needle or "").split("...", 1)[0].strip()
+        if not needle:
+            return []
+        root = Path(projects_root(user_id))
+        if not root.is_dir():
+            return []
+
+        matches: List[Dict[str, Any]] = []
+        for base in root.iterdir():
+            if not base.is_dir():
+                continue
+            try:
+                # glob.escape keeps an id prefix literal; resolving the project's
+                # work_dir is deferred until something actually matched, so a
+                # store with hundreds of projects costs one directory scan each.
+                found = list(base.glob(f"{glob.escape(needle)}*.jsonl"))
+            except OSError:
+                continue
+            if not found:
+                continue
+            work_dir = cls.project_work_dir(base)
+            matches.extend(cls._session_entry(f, work_dir) for f in found)
+        matches.sort(key=lambda s: s["mtime"], reverse=True)
+        return matches
+
+    @classmethod
+    def session_preview(
+        cls,
+        path: str,
+        max_chars: int = 250,
+        recent_limit: int = 5,
+    ) -> Dict[str, Any]:
+        """Lightweight preview of a session file for the /resume picker.
+
+        Returns ``{"first_user": str, "user_count": int, "recent_users": list}``
+        — the first user message (truncated), the number of real user turns,
+        and the last ``recent_limit`` user requests (each truncated). Window
+        preambles are skipped: those are injected oil-gauge text, not requests.
+        Reads the file once line-by-line so even multi-MB logs stay cheap;
+        malformed lines are skipped.
+        """
+        from reqflow.memory.session_search import strip_window_preamble
+
+        first_user = ""
+        user_count = 0
+        recent: deque = deque(maxlen=max(1, recent_limit))
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        entry = json.loads(s)
+                    except Exception:
+                        continue
+                    if entry.get("type") != "user":
+                        continue
+                    # Another agent's message or a job report: not a request
+                    # the person made, so not what the picker should show.
+                    if entry.get("automated") is True:
+                        continue
+                    content = entry.get("content") or ""
+                    if not isinstance(content, str):
+                        continue
+                    content = strip_window_preamble(content)
+                    if not content.strip():
+                        continue
+                    user_count += 1
+                    clipped = content[:max_chars]
+                    if not first_user:
+                        first_user = clipped
+                    recent.append(clipped)
+        except Exception:
+            pass
+        return {
+            "first_user": first_user,
+            "user_count": user_count,
+            "recent_users": list(recent),
+        }
+
+    # ---- sidecar metadata (session name) -----------------------------------
+    #
+    # Each session may have an optional sidecar JSON at
+    # ``<base_dir>/<session_id>.meta.json`` carrying user-supplied metadata.
+    # Today the only field is ``name`` (a short, human-friendly title shown
+    # in /resume picker and /status), but the schema is open so we can add
+    # more fields later without touching the JSONL data file.
+    #
+    # The sidecar is owned by SessionLog so all downstream callers (CLI,
+    # TUI, future web UI) get one unified API and never hand-roll the path
+    # or JSON shape — that's what
+    # ``fix_at_library_layer_for_downstream`` mandates.
+
+    @staticmethod
+    def _read_meta(meta_path: Path) -> Dict[str, Any]:
+        """Return sidecar metadata, or an empty dict if missing/malformed."""
+        try:
+            if not meta_path.exists():
+                return {}
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _read_meta_name(meta_path: Path) -> Optional[str]:
+        """Return the ``name`` field from a sidecar file, or ``None`` if the
+        file is missing / malformed / empty. Never raises — callers treat
+        a missing name as "no name set" and fall back to a preview."""
+        try:
+            return SessionLog._meta_name(SessionLog._read_meta(meta_path))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _read_meta_archived(meta_path: Path) -> bool:
+        """Return whether a session has been archived in sidecar metadata."""
+        return SessionLog._meta_archived(SessionLog._read_meta(meta_path))
+
+    @staticmethod
+    def _meta_name(data: Dict[str, Any]) -> Optional[str]:
+        name = data.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        return None
+
+    @staticmethod
+    def _meta_archived(data: Dict[str, Any]) -> bool:
+        return bool(data.get("archived"))
+
+    @staticmethod
+    def _meta_profile_name(data: Dict[str, Any]) -> Optional[str]:
+        name = data.get("profile_name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        return None
+
+    @staticmethod
+    def _meta_profile_source(data: Dict[str, Any]) -> Optional[str]:
+        source = data.get("profile_source")
+        if isinstance(source, str) and source.strip():
+            return source.strip()
+        return None
+
+    @staticmethod
+    def _meta_last_read_at(data: Dict[str, Any]) -> Optional[str]:
+        value = data.get("last_read_at")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return None
+
+    @staticmethod
+    def _meta_cli(data: Dict[str, Any]) -> Dict[str, Any]:
+        """Return the sidecar's ``cli`` block (saved CLI toggles), or ``{}``.
+
+        Shape is validated by :func:`reqflow.cli.prefs.normalize_cli_prefs`,
+        deliberately not here: the sidecar is a plain JSON blob and
+        ``session_log`` must not grow a dependency on the CLI package. What
+        this method guarantees is only that callers get a dict, never a
+        string or ``None``.
+        """
+        value = data.get("cli")
+        return dict(value) if isinstance(value, dict) else {}
+
+    def _write_meta(self, updates: Dict[str, Any]) -> None:
+        """Merge sidecar metadata updates and persist atomically."""
+        from datetime import datetime, timezone
+
+        self.meta_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = self._read_meta(self.meta_path)
+        payload.update(updates)
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        tmp = self.meta_path.with_suffix(self.meta_path.suffix + ".tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.meta_path)
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
+
+    def get_name(self) -> Optional[str]:
+        """Return the human-friendly name for THIS session, or ``None``
+        if the user has never renamed it."""
+        return self._read_meta_name(self.meta_path)
+
+    def set_name(self, name: str) -> None:
+        """Set (or overwrite) the human-friendly name for this session.
+
+        Writes ``<session_id>.meta.json`` atomically: write to a temp file
+        first then ``os.replace`` so a crash mid-write can never leave a
+        corrupt sidecar. Empty / whitespace-only names raise ``ValueError``
+        — for "clear the name" callers should use :meth:`clear_name`.
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("session name must be a non-empty string")
+        name = name.strip()
+        self._write_meta({"name": name})
+
+    def get_profile_name(self) -> Optional[str]:
+        """Return the config.yaml profile this session was last run with."""
+        return self._meta_profile_name(self._read_meta(self.meta_path))
+
+    def get_profile_source(self) -> Optional[str]:
+        """Return where this session profile came from, if recorded."""
+        return self._meta_profile_source(self._read_meta(self.meta_path))
+
+    def set_profile(self, name: str, source: str = "") -> None:
+        """Persist the config.yaml profile used by this session.
+
+        The profile body itself stays in config.yaml; the sidecar only records
+        the profile name so resume can pick the same provider/model setup even
+        when another session in the same work_dir has changed project.json's
+        current ``active_profile``.
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("session profile name must be a non-empty string")
+        updates = {"profile_name": name.strip()}
+        if isinstance(source, str) and source.strip():
+            updates["profile_source"] = source.strip()
+        self._write_meta(updates)
+
+    def get_forked_from(self) -> Optional[str]:
+        """Return the session this one was branched from, if it was a fork."""
+        return self._read_meta(self.meta_path).get("forked_from")
+
+    def get_cli_prefs(self) -> Dict[str, Any]:
+        """Return this session's saved CLI toggles (``{}`` when never set).
+
+        Unlike the model profile — which names a body that lives in
+        ``config.yaml`` — these are values with no other home, so the sidecar
+        holds them directly. Resume prefers them over ``project.json``: one
+        work_dir can hold several sessions that disagreed about, say, whether
+        reasoning should be streamed.
+        """
+        return self._meta_cli(self._read_meta(self.meta_path))
+
+    def set_cli_prefs(self, updates: Dict[str, Any]) -> None:
+        """Merge CLI toggles into the ``cli`` block of the sidecar.
+
+        Merging (rather than replacing) is what lets ``/reasoning off`` keep a
+        previously saved ``/statusbar`` choice; ``{key: None}`` removes a key
+        so a preference can go back to its default.
+        """
+        if not isinstance(updates, dict) or not updates:
+            return
+        merged = self.get_cli_prefs()
+        for key, value in updates.items():
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+        self._write_meta({"cli": merged})
+
+    def set_archived(self, archived: bool = True) -> None:
+        """Set the archived flag in sidecar metadata."""
+        self._write_meta({"archived": bool(archived)})
+
+    def get_last_read_at(self) -> Optional[str]:
+        """When the web UI last opened this session, or None if never marked."""
+        return self._meta_last_read_at(self._read_meta(self.meta_path))
+
+    def set_last_read_at(self, when: Optional[str] = None) -> str:
+        """Stamp the session as read. ``when`` defaults to now (ISO-8601)."""
+        ts = when.strip() if isinstance(when, str) and when.strip() else iso_timestamp()
+        self._write_meta({"last_read_at": ts})
+        return ts
+
+    def clear_name(self) -> bool:
+        """Delete the sidecar file. Returns ``True`` if a file was removed,
+        ``False`` if there was nothing to clear. Never raises on a missing
+        file — clearing an already-empty name is a no-op success path from
+        the caller's POV."""
+        try:
+            if self.meta_path.exists():
+                payload = self._read_meta(self.meta_path)
+                if "name" not in payload:
+                    return False
+                payload.pop("name", None)
+                if payload:
+                    from datetime import datetime, timezone
+
+                    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    tmp = self.meta_path.with_suffix(self.meta_path.suffix + ".tmp")
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        json.dump(payload, fh, ensure_ascii=False, indent=2)
+                    os.replace(tmp, self.meta_path)
+                else:
+                    self.meta_path.unlink()
+                return True
+        except Exception:
+            pass
+        return False
+
+    @classmethod
+    def rename_session(
+        cls,
+        session_id: str,
+        name: str,
+        base_dir: Optional[str] = None,
+        work_dir: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        """Convenience classmethod to rename a session by id without
+        instantiating the full ``SessionLog`` (no JSONL must exist either —
+        the sidecar can be written ahead of any logged turn).
+
+        Returns ``True`` on success. Raises ``ValueError`` for empty names.
+        """
+        base = (
+            Path(base_dir) if base_dir
+            else Path(_get_default_base_dir(work_dir=work_dir, user_id=user_id))
+        )
+        log = cls(session_id=session_id, base_dir=str(base))
+        log.set_name(name)
+        return True
+
+    @classmethod
+    def archive_session(
+        cls,
+        session_id: str,
+        archived: bool = True,
+        base_dir: Optional[str] = None,
+        work_dir: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        """Archive or unarchive a session by id using sidecar metadata."""
+        base = (
+            Path(base_dir) if base_dir
+            else Path(_get_default_base_dir(work_dir=work_dir, user_id=user_id))
+        )
+        log = cls(session_id=session_id, base_dir=str(base))
+        log.set_archived(archived)
+        return True
+
+    @classmethod
+    def mark_session_read(
+        cls,
+        session_id: str,
+        base_dir: Optional[str] = None,
+        work_dir: Optional[str] = None,
+        user_id: Optional[str] = None,
+        when: Optional[str] = None,
+    ) -> str:
+        """Record that the owner opened this session. Returns ``last_read_at``."""
+        base = (
+            Path(base_dir) if base_dir
+            else Path(_get_default_base_dir(work_dir=work_dir, user_id=user_id))
+        )
+        log = cls(session_id=session_id, base_dir=str(base))
+        return log.set_last_read_at(when)
+
+    # ------------------------------------------------------------------
+    # Fork: create a new session branching from a specific message
+    # ------------------------------------------------------------------
+
+    def fork(self, new_session_id: str, at_uuid: Optional[str] = None) -> "SessionLog":
+        """Fork this session into a new one, optionally truncated at at_uuid.
+
+        Mirrors CC's --fork-session: copies entries (up to at_uuid) into a new
+        JSONL file with re-stamped session_id. The original file is untouched
+        (append-only principle — old branches stay on disk).
+
+        Args:
+            new_session_id: The session_id for the forked session.
+            at_uuid: Optional UUID to truncate at (inclusive). None = copy all.
+
+        Returns:
+            A new SessionLog instance for the forked session.
+        """
+        if not self.path.exists():
+            raise FileNotFoundError(f"Session log not found: {self.path}")
+
+        new_log = SessionLog(
+            new_session_id,
+            base_dir=str(self.base_dir),
+            work_dir=self._cwd,
+            search_index=self._search_index if self._search_index_healthy else None,
+        )
+
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            # Re-stamp session_id (CC convention on fork)
+            entry["session_id"] = new_session_id
+            new_log._append(entry)
+            new_log._last_uuid = entry.get("uuid")
+            new_log._index_user_row(entry)
+
+            # Stop at the fork point
+            if at_uuid and entry.get("uuid") == at_uuid:
+                break
+
+        # Recorded here rather than by the caller so provenance cannot drift
+        # from the copy: /status reads it back to show what this branch came from.
+        source_meta = self._read_meta(self.meta_path)
+        fork_meta = {
+            key: source_meta[key]
+            for key in ("profile_name", "profile_source")
+            if isinstance(source_meta.get(key), str) and source_meta[key].strip()
+        }
+        # A branch is the same conversation seen from a second window; the view
+        # preferences travel with it, or the fork would silently start on the
+        # defaults while its source still hides reasoning.
+        if SessionLog._meta_cli(source_meta):
+            fork_meta["cli"] = SessionLog._meta_cli(source_meta)
+        fork_meta.update({"forked_from": self.session_id, "forked_at_uuid": at_uuid})
+        new_log._write_meta(fork_meta)
+
+        logger.debug(f"Forked session {self.session_id} → {new_session_id}"
+                    f"{f' at {at_uuid}' if at_uuid else ''}")
+        return new_log
+
+    # ------------------------------------------------------------------
+    # List user messages (for query-granularity resume picker)
+    # ------------------------------------------------------------------
+
+    def list_user_messages(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """List user messages from the session log (most recent first).
+
+        Used by /resume to show resumable query points.
+
+        Returns:
+            List of dicts with uuid, content (truncated), timestamp.
+        """
+        if not self.path.exists():
+            return []
+
+        user_msgs = []
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+                if entry.get("type") == "user":
+                    content = entry.get("content", "")
+                    user_msgs.append({
+                        "uuid": entry.get("uuid", ""),
+                        "content": content[:100] + ("..." if len(content) > 100 else ""),
+                        "timestamp": entry.get("timestamp", ""),
+                    })
+            except json.JSONDecodeError:
+                continue
+
+        # Most recent first, limited
+        return list(reversed(user_msgs[-limit:]))
+
+    def uuid_before(self, target_uuid: str) -> Optional[str]:
+        """Return the uuid of the entry immediately preceding ``target_uuid``.
+
+        ``fork``/``load`` truncate *inclusive* of the uuid they are given, so
+        branching off "just before I asked this" needs the entry in front of the
+        chosen message. Returns None when the target is the first entry (there
+        is nothing to keep) or is not in this log.
+        """
+        if not self.path.exists():
+            return None
+        previous: Optional[str] = None
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if entry.get("uuid") == target_uuid:
+                return previous
+            previous = entry.get("uuid")
+        return None
+
+    # ------------------------------------------------------------------
+    # Utilities
+    # ------------------------------------------------------------------
+
+    def analyze(self) -> Dict[str, Any]:
+        """Read-time Trace analysis over this JSONL (same payload as Web ``/traces``).
+
+        Does not write. Empty or missing files still return a valid analysis
+        dict with ``hasTimeline=False``.
+        """
+        from reqflow.memory.trace import analyze_entries
+
+        analysis = analyze_entries(self.iter_raw_entries())
+        analysis["session_id"] = self.session_id
+        analysis["meta"]["cwd"] = self._cwd
+        analysis["meta"]["gitBranch"] = self._git_branch
+        size = 0
+        modified = ""
+        if self.path.exists():
+            stat = self.path.stat()
+            size = stat.st_size
+            modified = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+        analysis["file"] = {
+            "path": str(self.path),
+            "sizeBytes": size,
+            "modifiedAt": modified,
+            "name": self.get_name() or "",
+        }
+        return analysis
+
+    def format_trace(self, *, round_n: Optional[int] = None) -> str:
+        """Plain-text Trace report (overview, or 1-based ``round_n`` detail)."""
+        from reqflow.memory.trace import format_trace_text
+
+        return format_trace_text(self.analyze(), round_n=round_n)
+
+    def export(self, dest: Union[str, Path], *, kind: str = "jsonl") -> Path:
+        """Write this session's trace to ``dest``.
+
+        ``kind="jsonl"`` copies the file (full transcript + events).
+        ``kind="analysis"`` writes the Web-identical analysis JSON.
+        """
+        dest_path = Path(dest)
+        if dest_path.exists() and dest_path.is_dir():
+            suffix = ".jsonl" if kind == "jsonl" else ".trace.json"
+            dest_path = dest_path / f"{self.session_id}{suffix}"
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "jsonl":
+            if not self.path.exists():
+                raise FileNotFoundError(f"session log not found: {self.path}")
+            shutil.copy2(self.path, dest_path)
+            return dest_path
+        if kind == "analysis":
+            dest_path.write_text(
+                json.dumps(self.analyze(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            return dest_path
+        raise ValueError("kind must be 'jsonl' or 'analysis'")
+
+    def exists(self) -> bool:
+        """Check if the session log file exists."""
+        return self.path.exists()
+
+    @property
+    def search_index_healthy(self) -> bool:
+        """Whether dual-write search indexing is still healthy."""
+        return self._search_index_healthy
+
+    @property
+    def search_index(self) -> Optional[Any]:
+        """Cross-session :class:`SessionIndex` this log writes to, if any."""
+        return self._search_index if self._search_index_healthy else None
+
+    @property
+    def cwd(self) -> str:
+        """Project directory stamped on this session's rows."""
+        return self._cwd
+
+    def entry_count(self) -> int:
+        """Count total entries in the log."""
+        if not self.path.exists():
+            return 0
+        return sum(1 for line in self.path.read_text(encoding="utf-8").splitlines() if line.strip())
+
+    def _append(self, entry: Dict) -> None:
+        """Append a single JSON entry as a new line (atomic write).
+
+        Disk errors are logged but not propagated — session logging is non-critical.
+        """
+        try:
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError as e:
+            logger.warning(f"SessionLog write failed ({self.path}): {e}")
+
+    def _index_user_row(self, entry: Dict[str, Any]) -> None:
+        """Best-effort dual-write of a human ``user`` row to the cross-session index.
+
+        JSONL remains the canonical session store; the index only accelerates
+        cross-session lookup and can be rebuilt by ``SessionIndex.backfill``.
+        On failure the index is marked unhealthy and dual-write stops for this
+        log instance, so a broken index cannot slow every turn.
+        """
+        if self._search_index is None or not self._search_index_healthy or entry.get("type") != "user":
+            return
+        try:
+            self._search_index.index_user_turn(entry)
+        except Exception as e:
+            self._search_index_healthy = False
+            logger.warning(f"Session index write disabled for session {self.session_id} after failure: {e}")

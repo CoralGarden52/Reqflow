@@ -1,0 +1,976 @@
+# -*- coding: utf-8 -*-
+"""Tool-call approval: registry, classifier, session grants, ApproveFn factory.
+
+The runner calls ``Agent.approve`` once per ``tool_call_id`` after
+``tool_call_started`` and before ``fc.execute()``. A missing registry (no
+LiveTurn / no TUI) is an immediate deny — never a hang. See
+``reqflow.agent.permissions`` for the three-tier product copy.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import json
+import os
+import re
+import shlex
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tuple
+
+from reqflow.tools.base import FunctionCall
+from reqflow.tools.acp_agent_tool import ACP_AGENT_TOOL, ACP_PERMISSION_TOOL
+from reqflow.tools.safety import (
+    check_command_safety,
+    command_matches_blocked,
+    is_read_only_command,
+    split_compound_command,
+)
+from reqflow.utils.log import logger
+
+ApprovalDecision = Literal["allow", "allow_prefix", "deny", "deny_prefix"]
+ApprovalRoute = Literal["allow", "ask", "deny"]
+
+# Set around ``fc.execute()`` after a human (or allow-all classify) allowed
+# the call, so execute-time ``check_command_safety`` / sandbox
+# ``blocked_commands`` do not contradict the card. Standalone
+# ``BuiltinExecuteTool.execute`` keeps the default False.
+approved_by_user: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "reqflow_approved_by_user", default=False,
+)
+
+DENIED_TOOL_RESULT = "Tool call denied by user."
+
+FILE_TOOLS = frozenset({"read_file", "write_file", "apply_patch", "glob", "grep"})
+WRITE_FILE_TOOLS = frozenset({"write_file", "apply_patch"})
+EXECUTE_TOOLS = frozenset({"execute", "bash", "shell", "run_command"})
+NETWORK_TOOLS = frozenset({"web_search", "fetch_url"})
+# Session-local / product builtins Codex Ask would not prompt on as
+# "file writes". Never inspect ``action``. Ask still parks ``write_file`` /
+# ``apply_patch``, mutating ``execute``, and network tools.
+BENIGN_ALWAYS_ALLOW = frozenset({
+    "write_todos",
+    "ask_user_question",
+    "save_memory",
+    "forget_memory",
+    "search_memory",
+    "search_session",
+    "list_skills",
+    "get_skill_info",
+    "self_manage",
+    "list_agents",
+    "send_message",
+    "task",
+    "delegate",
+    "wait",
+    "cronjob",
+    "worktree",
+    "use_capability",
+})
+
+_BENIGN_REDIRECT = re.compile(r"\d*>&\d*|&>\s*/dev/null|\d*>>?\s*/dev/null")
+
+# ``check_command_safety`` warn hits that are still "ask" in ask/auto (the
+# block set already covers ``rm -rf /`` / fork bombs). Recursive ``rm`` of a
+# normal path stays a warn, not this list.
+_HARD_UNSAFE_WARN = frozenset({
+    "overwrite system config under /etc",
+    "overwrite SSH config",
+    "sudoers modification",
+    "sudoers edit",
+    "SSH authorized_keys modification",
+    "SSH key generation in system path",
+})
+_DEFAULT_BLOCKED_COMMANDS: Optional[List[str]] = None
+
+
+@dataclass(frozen=True)
+class PendingApproval:
+    """One parked tool call, keyed by ``tool_call_id``."""
+
+    tool_call_id: str
+    name: str
+    arguments: Dict[str, Any]
+    question: str
+    preview: str
+    similar_label: str = ""
+    options: Tuple[ApprovalDecision, ...] = ("allow", "allow_prefix", "deny", "deny_prefix")
+
+
+@dataclass
+class _PendingEntry:
+    pending: PendingApproval
+    future: asyncio.Future
+
+
+class ApprovalRegistry:
+    """Pending approvals for one LiveTurn (key = ``tool_call_id``)."""
+
+    def __init__(self) -> None:
+        self._pending: Dict[str, _PendingEntry] = {}
+
+    @property
+    def size(self) -> int:
+        return len(self._pending)
+
+    def is_parked(self, tool_call_id: str) -> bool:
+        """Is this id still waiting for someone to decide it?
+
+        The hook path polls this. The terminal's answer is applied through
+        ``decide``, so a ``False`` here means the user already answered
+        elsewhere and the hook's process should be killed rather than awaited.
+        """
+        entry = self._pending.get(tool_call_id)
+        return entry is not None and not entry.future.done()
+
+    def list(self) -> List[PendingApproval]:
+        return [entry.pending for entry in self._pending.values()]
+
+    def wait(self, pending: PendingApproval) -> Awaitable[ApprovalDecision]:
+        """Register and wait. Re-registering the same id resolves the old wait as deny."""
+        existing = self._pending.get(pending.tool_call_id)
+        if existing is not None and not existing.future.done():
+            existing.future.set_result("deny")
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+        self._pending[pending.tool_call_id] = _PendingEntry(pending=pending, future=future)
+        return future
+
+    def decide(self, tool_call_id: str, decision: ApprovalDecision) -> bool:
+        """Submit a decision. Returns False if the id is unknown or already decided."""
+        entry = self._pending.pop(tool_call_id, None)
+        if entry is None or entry.future.done():
+            return False
+        entry.future.set_result(decision)
+        return True
+
+    def deny_all(self) -> None:
+        """Resolve every pending wait as deny (interrupt / cancel)."""
+        for tool_call_id in list(self._pending):
+            self.decide(tool_call_id, "deny")
+
+
+@dataclass
+class SessionGrants:
+    """Allow-once (ephemeral) plus allow-similar / deny-similar (project.json).
+
+    ``path_exact`` / ``network_keys`` last for this process only. Prefix
+    fields are the project approval table: loaded from and saved to
+    ``project.json`` ``approvals`` (same file as ``work_dir`` /
+    ``active_profile``). Deny prefixes win over allow prefixes in
+    ``ask`` / ``auto``. ``allow-all`` ignores them (warn + record, still run).
+    """
+
+    path_exact: set = field(default_factory=set)
+    path_prefixes: set = field(default_factory=set)
+    command_prefixes: List[Tuple[str, ...]] = field(default_factory=list)
+    network_keys: set = field(default_factory=set)
+    network_tools: set = field(default_factory=set)
+    tool_names: set = field(default_factory=set)
+    deny_path_prefixes: set = field(default_factory=set)
+    deny_command_prefixes: List[Tuple[str, ...]] = field(default_factory=list)
+    deny_network_tools: set = field(default_factory=set)
+    deny_tool_names: set = field(default_factory=set)
+
+    def durable_payload(self) -> Dict[str, Any]:
+        """JSON object for ``project.json`` ``approvals``. Empty keys omitted."""
+        payload: Dict[str, Any] = {}
+        if self.command_prefixes:
+            cmds = [list(t) for t in self.command_prefixes if len(t) >= 2]
+            if cmds:
+                payload["command_prefixes"] = cmds
+        if self.path_prefixes:
+            payload["path_prefixes"] = sorted(self.path_prefixes)
+        if self.network_tools:
+            payload["network_tools"] = sorted(self.network_tools)
+        if self.tool_names:
+            payload["tool_names"] = sorted(self.tool_names)
+        if self.deny_command_prefixes:
+            deny_cmds = [list(t) for t in self.deny_command_prefixes if len(t) >= 2]
+            if deny_cmds:
+                payload["deny_command_prefixes"] = deny_cmds
+        if self.deny_path_prefixes:
+            payload["deny_path_prefixes"] = sorted(self.deny_path_prefixes)
+        if self.deny_network_tools:
+            payload["deny_network_tools"] = sorted(self.deny_network_tools)
+        if self.deny_tool_names:
+            payload["deny_tool_names"] = sorted(self.deny_tool_names)
+        return payload
+
+    def absorb_durable(self, data: Any) -> None:
+        """Union prefix grants from a ``project.json`` ``approvals`` object."""
+        if not isinstance(data, dict):
+            return
+        raw_cmds = data.get("command_prefixes")
+        if isinstance(raw_cmds, list):
+            for item in raw_cmds:
+                tokens = _coerce_command_prefix(item)
+                if tokens and tokens not in self.command_prefixes:
+                    self.command_prefixes.append(tokens)
+        raw_paths = data.get("path_prefixes")
+        if isinstance(raw_paths, list):
+            for path in raw_paths:
+                if isinstance(path, str) and path:
+                    self.path_prefixes.add(path)
+        raw_net = data.get("network_tools")
+        if isinstance(raw_net, list):
+            for name in raw_net:
+                if isinstance(name, str) and name:
+                    self.network_tools.add(name)
+        raw_tools = data.get("tool_names")
+        if isinstance(raw_tools, list):
+            for name in raw_tools:
+                if isinstance(name, str) and name:
+                    self.tool_names.add(name)
+        self._absorb_deny_lists(data)
+
+    def _absorb_deny_lists(self, data: dict) -> None:
+        raw_cmds = data.get("deny_command_prefixes")
+        if isinstance(raw_cmds, list):
+            for item in raw_cmds:
+                tokens = _coerce_command_prefix(item)
+                if tokens and tokens not in self.deny_command_prefixes:
+                    self.deny_command_prefixes.append(tokens)
+        raw_paths = data.get("deny_path_prefixes")
+        if isinstance(raw_paths, list):
+            for path in raw_paths:
+                if isinstance(path, str) and path:
+                    self.deny_path_prefixes.add(path)
+        raw_net = data.get("deny_network_tools")
+        if isinstance(raw_net, list):
+            for name in raw_net:
+                if isinstance(name, str) and name:
+                    self.deny_network_tools.add(name)
+        raw_tools = data.get("deny_tool_names")
+        if isinstance(raw_tools, list):
+            for name in raw_tools:
+                if isinstance(name, str) and name:
+                    self.deny_tool_names.add(name)
+
+    def covers(self, fc: FunctionCall, *, work_dir: Optional[str]) -> bool:
+        name = fc.function.name
+        if name in self.tool_names:
+            return True
+        if name in FILE_TOOLS:
+            paths = call_paths(fc, work_dir=work_dir)
+            if not paths:
+                return False
+            return all(self._path_covered(p) for p in paths)
+        if name in EXECUTE_TOOLS:
+            command = _call_command(fc)
+            return bool(command) and self._command_covered(command)
+        if name in NETWORK_TOOLS:
+            if name in self.network_tools:
+                return True
+            key = _network_key(fc)
+            return key is not None and key in self.network_keys
+        return False
+
+    def denies(self, fc: FunctionCall, *, work_dir: Optional[str]) -> bool:
+        name = fc.function.name
+        if name in self.deny_tool_names:
+            return True
+        if name in FILE_TOOLS:
+            paths = call_paths(fc, work_dir=work_dir)
+            if not paths:
+                return False
+            return all(self._path_denied(p) for p in paths)
+        if name in EXECUTE_TOOLS:
+            command = _call_command(fc)
+            return bool(command) and self._command_denied(command)
+        if name in NETWORK_TOOLS:
+            return name in self.deny_network_tools
+        return False
+
+    def add_path(self, resolved: str, *, prefix: bool) -> None:
+        if prefix:
+            self.path_prefixes.add(resolved)
+            self.deny_path_prefixes.discard(resolved)
+        else:
+            self.path_exact.add(resolved)
+            self.deny_path_prefixes.discard(resolved)
+
+    def add_command_prefix(self, command: str) -> None:
+        tokens = command_class_tokens(command)
+        if tokens and tokens not in self.command_prefixes:
+            self.command_prefixes.append(tokens)
+        if tokens and tokens in self.deny_command_prefixes:
+            self.deny_command_prefixes.remove(tokens)
+
+    def add_network(self, fc: FunctionCall, *, prefix: bool) -> None:
+        name = fc.function.name
+        if prefix:
+            self.network_tools.add(name)
+            self.deny_network_tools.discard(name)
+            return
+        key = _network_key(fc)
+        if key is not None:
+            self.network_keys.add(key)
+
+    def add_tool_name(self, name: str) -> None:
+        self.tool_names.add(name)
+        self.deny_tool_names.discard(name)
+
+    def add_deny_path(self, resolved: str) -> None:
+        self.deny_path_prefixes.add(resolved)
+        self.path_prefixes.discard(resolved)
+        self.path_exact.discard(resolved)
+
+    def add_deny_command_prefix(self, command: str) -> None:
+        tokens = command_class_tokens(command)
+        if tokens and tokens not in self.deny_command_prefixes:
+            self.deny_command_prefixes.append(tokens)
+        if tokens and tokens in self.command_prefixes:
+            self.command_prefixes.remove(tokens)
+
+    def add_deny_network(self, name: str) -> None:
+        self.deny_network_tools.add(name)
+        self.network_tools.discard(name)
+
+    def add_deny_tool_name(self, name: str) -> None:
+        self.deny_tool_names.add(name)
+        self.tool_names.discard(name)
+
+    def _path_covered(self, resolved: str) -> bool:
+        if resolved in self.path_exact:
+            return True
+        for prefix in self.path_prefixes:
+            if _path_is_under(resolved, prefix):
+                return True
+        return False
+
+    def _command_covered(self, command: str) -> bool:
+        tokens = command_class_tokens(command)
+        if tokens is None:
+            return False
+        for prefix in self.command_prefixes:
+            if len(prefix) < 2:
+                continue
+            if len(tokens) >= len(prefix) and tokens[: len(prefix)] == prefix:
+                return True
+        return False
+
+    def _path_denied(self, resolved: str) -> bool:
+        for prefix in self.deny_path_prefixes:
+            if _path_is_under(resolved, prefix):
+                return True
+        return False
+
+    def _command_denied(self, command: str) -> bool:
+        tokens = command_class_tokens(command)
+        if tokens is None:
+            return False
+        for prefix in self.deny_command_prefixes:
+            if len(prefix) < 2:
+                continue
+            if len(tokens) >= len(prefix) and tokens[: len(prefix)] == prefix:
+                return True
+        return False
+
+
+def sync_grants_from_project(
+    grants: SessionGrants,
+    *,
+    work_dir: Optional[str],
+    user_id: Optional[str],
+) -> None:
+    """Pull this project's durable approval table into ``grants``."""
+    if not work_dir:
+        return
+    from reqflow.config.project import project_base_dir, read_project_file
+
+    grants.absorb_durable(read_project_file(project_base_dir(work_dir, user_id)).get("approvals"))
+
+
+def persist_grants_to_project(
+    grants: SessionGrants,
+    *,
+    work_dir: Optional[str],
+    user_id: Optional[str],
+) -> None:
+    """Union ``grants`` prefix fields into ``project.json`` ``approvals``."""
+    if not work_dir:
+        return
+    from reqflow.config.project import (
+        ensure_project_work_dir,
+        project_base_dir,
+        read_project_file,
+        write_project_file,
+    )
+
+    base = project_base_dir(work_dir, user_id)
+    try:
+        ensure_project_work_dir(base, work_dir)
+        data = read_project_file(base)
+        merged = SessionGrants()
+        merged.absorb_durable(data.get("approvals"))
+        merged.absorb_durable(grants.durable_payload())
+        _reconcile_allow_deny(merged, grants)
+        payload = merged.durable_payload()
+        if payload:
+            data["approvals"] = payload
+        else:
+            data.pop("approvals", None)
+        write_project_file(base, data)
+    except OSError as e:
+        logger.debug(f"Could not persist project approvals: {e}")
+
+
+def _reconcile_allow_deny(merged: SessionGrants, grants: SessionGrants) -> None:
+    """Last write on this session wins when the same class is both allowed and denied."""
+    for tokens in grants.command_prefixes:
+        if tokens in merged.deny_command_prefixes:
+            merged.deny_command_prefixes.remove(tokens)
+    for tokens in grants.deny_command_prefixes:
+        if tokens in merged.command_prefixes:
+            merged.command_prefixes.remove(tokens)
+    for path in grants.path_prefixes:
+        merged.deny_path_prefixes.discard(path)
+    for path in grants.deny_path_prefixes:
+        merged.path_prefixes.discard(path)
+        merged.path_exact.discard(path)
+    for name in grants.network_tools:
+        merged.deny_network_tools.discard(name)
+    for name in grants.deny_network_tools:
+        merged.network_tools.discard(name)
+    for name in grants.tool_names:
+        merged.deny_tool_names.discard(name)
+    for name in grants.deny_tool_names:
+        merged.tool_names.discard(name)
+
+
+def _coerce_command_prefix(item: Any) -> Optional[Tuple[str, ...]]:
+    if not isinstance(item, (list, tuple)) or not item:
+        return None
+    tokens = tuple(part for part in item if isinstance(part, str) and part)
+    if len(tokens) < 2:
+        return None
+    return tokens
+
+
+def classify(
+    mode: str,
+    fc: FunctionCall,
+    grants: SessionGrants,
+    *,
+    work_dir: Optional[str],
+) -> ApprovalRoute:
+    """Return ``allow`` (run now), ``ask`` (park), or ``deny`` (no card).
+
+    Modes nest: ``auto`` is a superset of ``ask``, ``allow-all`` is root.
+    Project deny grants apply only in ``ask`` / ``auto``. ``allow-all``
+    never parks and never denies. Neither tier inspects ``action``.
+    """
+    if mode == "allow-all":
+        return "allow"
+    if grants.denies(fc, work_dir=work_dir):
+        return "deny"
+    # Leaving the OS sandbox is the one execute decision no grant covers: an
+    # "allow similar" given to a sandboxed `git push` was not given to running
+    # it unconfined. Checked before ``covers`` and before the read-only fast path.
+    # An external agent asking to step outside *its* sandbox is the same call.
+    if is_sandbox_escalation(fc) or fc.function.name == ACP_PERMISSION_TOOL:
+        return "ask"
+    if grants.covers(fc, work_dir=work_dir):
+        return "allow"
+
+    name = fc.function.name
+    if name in BENIGN_ALWAYS_ALLOW:
+        return "allow"
+    if _is_hard_unsafe(fc, work_dir=work_dir):
+        return "ask"
+
+    if mode == "auto":
+        if name not in WRITE_FILE_TOOLS:
+            return "allow"
+        paths = call_paths(fc, work_dir=work_dir)
+        if not paths or any(_file_needs_approval(p, work_dir=work_dir) for p in paths):
+            return "ask"
+        return "allow"
+
+    # `acp_agent` hands work to an agent that edits files on its own; in ask
+    # that is a write like any other.
+    if name in WRITE_FILE_TOOLS or name == ACP_AGENT_TOOL:
+        return "ask"
+    if name in FILE_TOOLS:
+        return "allow"
+    if name in EXECUTE_TOOLS:
+        command = _call_command(fc) or ""
+        ok, _reason = is_read_only_command(command)
+        return "allow" if ok else "ask"
+    if name in NETWORK_TOOLS:
+        return "ask"
+    return "allow"
+
+
+def is_sandbox_escalation(fc: FunctionCall) -> bool:
+    """Does this ``execute`` call ask to run outside the OS sandbox?
+
+    Anything but an absent / false ``escalate`` counts. The entrypoint's
+    validation turns more than ``true`` into True (``"yes"``, ``1``), so the
+    predicate errs toward asking: a needless card is the cheap mistake here.
+    """
+    if fc.function.name not in EXECUTE_TOOLS:
+        return False
+    return (fc.arguments or {}).get("escalate") not in (None, False)
+
+
+def _default_blocked_commands() -> List[str]:
+    global _DEFAULT_BLOCKED_COMMANDS
+    if _DEFAULT_BLOCKED_COMMANDS is None:
+        from reqflow.agent.config import SandboxConfig
+
+        _DEFAULT_BLOCKED_COMMANDS = list(SandboxConfig().blocked_commands)
+    return _DEFAULT_BLOCKED_COMMANDS
+
+
+def _is_hard_unsafe(fc: FunctionCall, *, work_dir: Optional[str]) -> bool:
+    name = fc.function.name
+    if name in WRITE_FILE_TOOLS:
+        paths = call_paths(fc, work_dir=work_dir)
+        return bool(paths) and any(_is_sensitive_path(p) for p in paths)
+    if name not in EXECUTE_TOOLS:
+        return False
+    command = _call_command(fc) or ""
+    if not command:
+        return False
+    safety = check_command_safety(command)
+    if safety["action"] == "block":
+        return True
+    if safety["action"] == "warn" and safety["pattern"] in _HARD_UNSAFE_WARN:
+        return True
+    return any(
+        command_matches_blocked(command, blocked)
+        for blocked in _default_blocked_commands()
+    )
+
+
+def command_allows_prefix(command: str) -> bool:
+    """Compound commands, redirects, substitutions, and heredocs are allow-once only."""
+    segments = split_compound_command(command) or [command]
+    if len(segments) != 1:
+        return False
+    if "$(" in command or "`" in command or "<<" in command:
+        return False
+    stripped = _BENIGN_REDIRECT.sub("", command)
+    if ">" in stripped:
+        return False
+    return command_class_tokens(command) is not None
+
+
+def command_class_tokens(command: str) -> Optional[Tuple[str, ...]]:
+    """Argv class for allow-similar: command + flags (+ one subcommand), never filenames.
+
+    ``rm -f /tmp/a.ini`` → ``("rm", "-f")``. Returns None (allow-once only) for
+    compound commands and for a class shorter than 2 tokens — otherwise
+    ``bash deploy.sh`` would grant every later ``bash -c`` / ``python -c`` /
+    ``sudo …``. Flags that appear after the first positional (``find . -name``)
+    stay in the class; that is a known argv-class blind spot, not a second
+    matcher.
+    """
+    segments = split_compound_command(command) or [command]
+    if len(segments) != 1:
+        return None
+    try:
+        tokens = tuple(shlex.split(segments[0]))
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    out: List[str] = [tokens[0]]
+    saw_positional = False
+    for tok in tokens[1:]:
+        if _is_flag_token(tok):
+            out.append(tok)
+            continue
+        if _looks_like_path_or_file(tok):
+            break
+        if saw_positional:
+            break
+        out.append(tok)
+        saw_positional = True
+    if len(out) < 2:
+        return None
+    return tuple(out)
+
+
+def command_class_display(command: str) -> str:
+    tokens = command_class_tokens(command)
+    return " ".join(tokens) if tokens else ""
+
+
+def call_paths(fc: FunctionCall, *, work_dir: Optional[str]) -> List[str]:
+    """Resolved filesystem paths this file-tool call would touch. Empty = unknown."""
+    args = fc.arguments or {}
+    name = fc.function.name
+    raw: List[str] = []
+    if name in ("read_file", "write_file"):
+        path = args.get("file_path")
+        if isinstance(path, str) and path:
+            raw.append(path)
+    elif name in ("glob", "grep"):
+        path = args.get("path", ".")
+        if isinstance(path, str) and path:
+            raw.append(path)
+        else:
+            raw.append(".")
+    elif name == "apply_patch":
+        patch = args.get("patch") or ""
+        if not isinstance(patch, str):
+            return []
+        try:
+            from reqflow.tools.patch import parse_patch_envelope
+
+            raw.extend(op.path for op in parse_patch_envelope(patch))
+        except (ValueError, TypeError):
+            return []
+    return [_resolve_tool_path(p, work_dir) for p in raw]
+
+
+def describe_approval(fc: FunctionCall, *, work_dir: Optional[str] = None) -> Tuple[str, str]:
+    """``(question, preview)`` for an approval card. No extra LLM call."""
+    name = fc.function.name
+    args = fc.arguments or {}
+    if name in EXECUTE_TOOLS:
+        preview = str(args.get("command") or "")
+        if is_sandbox_escalation(fc):
+            return "Allow running this command OUTSIDE the sandbox?", preview
+        return "Allow running the following command?", preview
+    if name in FILE_TOOLS:
+        preview = "; ".join(call_paths(fc, work_dir=work_dir) or [str(args)])
+        return f"Allow this {name} call?", preview
+    if name == "web_search":
+        preview = str(args.get("queries") or "")
+        return "Allow this web search?", preview
+    if name == "fetch_url":
+        preview = str(args.get("url") or "")
+        return "Allow fetching this URL?", preview
+    if name == ACP_PERMISSION_TOOL:
+        lines = [f"[{args['kind']}] {args['title']}", *args["paths"]]
+        return f"Allow {args['runner']} to do this?", "\n".join(lines)
+    preview = json.dumps(args, ensure_ascii=False, default=str)
+    return f"Allow this {name} call?", preview
+
+
+def apply_path_grant_on_agent(agent: Any, path: str, *, prefix: bool) -> None:
+    """Write a session path grant onto every BuiltinFileTool the agent holds."""
+    from reqflow.tools.builtin.file_tool import BuiltinFileTool
+
+    for tool in agent.tools or []:
+        if isinstance(tool, BuiltinFileTool):
+            tool.grant_path_access(path, prefix=prefix)
+
+
+def make_approve(
+    *,
+    get_mode: Callable[[], str],
+    get_grants: Callable[[], SessionGrants],
+    get_registry: Callable[[], Optional[ApprovalRegistry]],
+    get_work_dir: Callable[[], Optional[str]],
+    publish: Callable[[PendingApproval], None],
+    apply_path_grant: Callable[[str, bool], None],
+    get_user_id: Optional[Callable[[], Optional[str]]] = None,
+) -> Callable[[FunctionCall], Awaitable[ApprovalDecision]]:
+    """Build the ``Agent.approve`` callback.
+
+    ``get_registry`` returning None is an immediate deny on the manual path
+    (no LiveTurn, IM, cron, non-streaming POST, SDK without a TUI).
+    Allow-similar grants are stored in this project's ``project.json``.
+    """
+
+    async def approve(fc: FunctionCall) -> ApprovalDecision:
+        mode = get_mode()
+        grants = get_grants()
+        work_dir = get_work_dir()
+        user_id = get_user_id() if get_user_id is not None else None
+        sync_grants_from_project(grants, work_dir=work_dir, user_id=user_id)
+        for path in list(grants.path_prefixes):
+            apply_path_grant(path, True)
+        route = classify(mode, fc, grants, work_dir=work_dir)
+        if route == "allow":
+            if mode == "allow-all":
+                _note_allow_all_passthrough(fc, grants, work_dir=work_dir)
+            return "allow"
+        if route == "deny":
+            fc.approval_trace = {
+                "tool": fc.function.name,
+                "arguments": _clip_trace_args(fc.arguments or {}),
+                "mode": mode,
+                "decision": "deny",
+                "reason": "deny_grant",
+                "wait_s": 0,
+                "grant": None,
+            }
+            return "deny"
+        registry = get_registry()
+        if registry is None:
+            return "deny"
+        question, preview = describe_approval(fc, work_dir=work_dir)
+        similar_label = _similar_label_for(fc)
+        options = _approval_options(fc)
+        pending = PendingApproval(
+            tool_call_id=fc.call_id or "",
+            name=fc.function.name,
+            arguments=dict(fc.arguments or {}),
+            question=question,
+            preview=preview,
+            similar_label=similar_label,
+            options=options,
+        )
+        fc.approval_waited = True
+        started = time.monotonic()
+        waiter = registry.wait(pending)
+        publish(pending)
+        decision = await waiter
+        wait_s = round(time.monotonic() - started, 2)
+        if decision not in ("allow", "allow_prefix", "deny", "deny_prefix"):
+            decision = "deny"
+        grant: Optional[Dict[str, Any]] = None
+        if decision == "deny_prefix":
+            grant = _record_deny_grant(fc, grants, work_dir=work_dir)
+            persist_grants_to_project(grants, work_dir=work_dir, user_id=user_id)
+        elif decision != "deny":
+            prefix = decision == "allow_prefix"
+            grant = _record_grant(fc, grants, work_dir=work_dir, prefix=prefix)
+            if prefix:
+                persist_grants_to_project(grants, work_dir=work_dir, user_id=user_id)
+            if fc.function.name in FILE_TOOLS:
+                for path in call_paths(fc, work_dir=work_dir):
+                    sensitive = _is_sensitive_path(path)
+                    apply_path_grant(path, prefix and not sensitive)
+        fc.approval_trace = {
+            "tool": fc.function.name,
+            "arguments": _clip_trace_args(fc.arguments or {}),
+            "question": question,
+            "preview": preview,
+            "options": list(options),
+            "similar_label": similar_label or None,
+            "mode": mode,
+            "decision": decision,
+            "wait_s": wait_s,
+            "grant": grant,
+        }
+        return decision
+
+    return approve
+
+
+def _note_allow_all_passthrough(
+    fc: FunctionCall,
+    grants: SessionGrants,
+    work_dir: Optional[str],
+) -> None:
+    """Warn + record when allow-all runs a call ask/auto would deny or park as unsafe."""
+    if grants.denies(fc, work_dir=work_dir):
+        reason = "allow_all_ignore_deny"
+        logger.warning(
+            "allow-all: ignoring project deny for %s", fc.function.name,
+        )
+    elif _is_hard_unsafe(fc, work_dir=work_dir):
+        reason = "allow_all_hard_unsafe"
+        logger.warning(
+            "allow-all: running hard-unsafe %s", fc.function.name,
+        )
+    else:
+        return
+    fc.approval_trace = {
+        "tool": fc.function.name,
+        "arguments": _clip_trace_args(fc.arguments or {}),
+        "mode": "allow-all",
+        "decision": "allow",
+        "reason": reason,
+        "wait_s": 0,
+        "grant": None,
+    }
+
+
+def _similar_label_for(fc: FunctionCall) -> str:
+    if fc.function.name in EXECUTE_TOOLS:
+        return command_class_display(_call_command(fc) or "")
+    if fc.function.name in NETWORK_TOOLS:
+        return fc.function.name
+    return ""
+
+
+def _approval_options(fc: FunctionCall) -> Tuple[ApprovalDecision, ...]:
+    if fc.function.name == ACP_PERMISSION_TOOL:
+        return ("allow", "deny")
+    if fc.function.name in EXECUTE_TOOLS:
+        if is_sandbox_escalation(fc):
+            return ("allow", "deny")
+        command = _call_command(fc) or ""
+        if not command_allows_prefix(command) or not command_class_display(command):
+            return ("allow", "deny")
+    return ("allow", "allow_prefix", "deny", "deny_prefix")
+
+
+def _record_grant(
+    fc: FunctionCall,
+    grants: SessionGrants,
+    *,
+    work_dir: Optional[str],
+    prefix: bool,
+) -> Dict[str, Any]:
+    """Apply the session/project grant and return what was stored for the trace."""
+    name = fc.function.name
+    if name in FILE_TOOLS:
+        paths: List[str] = []
+        similar = False
+        for path in call_paths(fc, work_dir=work_dir):
+            sensitive = _is_sensitive_path(path)
+            granted = path
+            store_prefix = prefix and not sensitive
+            if store_prefix:
+                granted = path if Path(path).is_dir() else str(Path(path).parent)
+                similar = True
+            grants.add_path(granted, prefix=store_prefix)
+            paths.append(granted)
+        return {
+            "scope": "similar" if similar else "once",
+            "persisted": similar,
+            "kind": "path",
+            "paths": paths,
+        }
+    if name in EXECUTE_TOOLS:
+        command = _call_command(fc) or ""
+        stored = prefix and command_allows_prefix(command)
+        if stored:
+            grants.add_command_prefix(command)
+        return {
+            "scope": "similar" if stored else "once",
+            "persisted": stored,
+            "kind": "command",
+            "command_class": command_class_display(command) if stored else "",
+            "command": command,
+        }
+    if name in NETWORK_TOOLS:
+        grants.add_network(fc, prefix=prefix)
+        return {
+            "scope": "similar" if prefix else "once",
+            "persisted": prefix,
+            "kind": "network",
+            "tool": name,
+        }
+    if prefix:
+        grants.add_tool_name(name)
+        return {"scope": "similar", "persisted": True, "kind": "tool", "tool": name}
+    return {"scope": "once", "persisted": False, "kind": "tool", "tool": name}
+
+
+def _record_deny_grant(
+    fc: FunctionCall,
+    grants: SessionGrants,
+    *,
+    work_dir: Optional[str],
+) -> Dict[str, Any]:
+    """Persist a similar-deny and return what was stored for the trace."""
+    name = fc.function.name
+    if name in FILE_TOOLS:
+        paths: List[str] = []
+        for path in call_paths(fc, work_dir=work_dir):
+            stored = path if _is_sensitive_path(path) or Path(path).is_dir() else str(Path(path).parent)
+            grants.add_deny_path(stored)
+            paths.append(stored)
+        return {
+            "scope": "similar",
+            "persisted": True,
+            "kind": "path",
+            "paths": paths,
+        }
+    if name in EXECUTE_TOOLS:
+        command = _call_command(fc) or ""
+        stored = command_allows_prefix(command)
+        if stored:
+            grants.add_deny_command_prefix(command)
+        return {
+            "scope": "similar" if stored else "once",
+            "persisted": stored,
+            "kind": "command",
+            "command_class": command_class_display(command) if stored else "",
+            "command": command,
+        }
+    if name in NETWORK_TOOLS:
+        grants.add_deny_network(name)
+        return {
+            "scope": "similar",
+            "persisted": True,
+            "kind": "network",
+            "tool": name,
+        }
+    grants.add_deny_tool_name(name)
+    return {"scope": "similar", "persisted": True, "kind": "tool", "tool": name}
+
+
+_TRACE_ARG_CHARS = 2000
+
+
+def _clip_trace_args(args: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in args.items():
+        if isinstance(value, str) and len(value) > _TRACE_ARG_CHARS:
+            out[key] = f"{value[:_TRACE_ARG_CHARS]}… ({len(value)} chars)"
+        else:
+            out[key] = value
+    return out
+
+
+def _file_needs_approval(resolved: str, *, work_dir: Optional[str]) -> bool:
+    if _is_sensitive_path(resolved):
+        return True
+    if not work_dir:
+        return True
+    return not _path_is_under(resolved, _resolve_tool_path(work_dir, None))
+
+
+def _is_sensitive_path(filepath: str) -> bool:
+    from reqflow.tools.builtin.file_tool import is_sensitive_write_path
+
+    return is_sensitive_write_path(filepath)
+
+
+def _resolve_tool_path(path: str, work_dir: Optional[str]) -> str:
+    expanded = Path(path).expanduser()
+    if not expanded.is_absolute():
+        root = Path(work_dir).expanduser() if work_dir else Path.cwd()
+        expanded = root / expanded
+    try:
+        return str(expanded.resolve())
+    except (OSError, ValueError):
+        return str(expanded)
+
+
+def _path_is_under(resolved: str, root: str) -> bool:
+    if resolved == root:
+        return True
+    prefix = root.rstrip("/\\")
+    return resolved.startswith(prefix + "/") or resolved.startswith(prefix + os.sep)
+
+
+def _is_flag_token(tok: str) -> bool:
+    return tok.startswith("-") and tok != "-"
+
+
+def _looks_like_path_or_file(tok: str) -> bool:
+    if tok.startswith(("/", "~", "./", "../")) or "/" in tok or "\\" in tok:
+        return True
+    name = Path(tok).name
+    return "." in name and not name.startswith(".")
+
+
+def _call_command(fc: FunctionCall) -> Optional[str]:
+    command = (fc.arguments or {}).get("command")
+    return command if isinstance(command, str) else None
+
+
+def _network_key(fc: FunctionCall) -> Optional[str]:
+    args = fc.arguments or {}
+    if fc.function.name == "web_search":
+        queries = args.get("queries")
+        if queries is None:
+            return None
+        return json.dumps(queries, ensure_ascii=False, sort_keys=True, default=str)
+    if fc.function.name == "fetch_url":
+        url = args.get("url")
+        return url if isinstance(url, str) else None
+    return None

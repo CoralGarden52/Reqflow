@@ -1,0 +1,95 @@
+name: Linux build
+on:
+  workflow_dispatch:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+
+jobs:
+  test-ubuntu:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # python-version: [ "3.10", "3.11", "3.12" ]
+        python-version: [ "3.12" ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-${{ matrix.python-version }}-
+
+      - name: Smoke test latest PyPI release
+        run: |
+          pip install -U reqflow
+          cd "$RUNNER_TEMP"
+          python -c "import reqflow; print(reqflow.__version__, reqflow.__file__)"
+          pip uninstall -y reqflow
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            sdk-ts/package-lock.json
+
+      - name: Build Web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Test @reqflow-ai/sdk
+        working-directory: sdk-ts
+        run: |
+          npm ci
+          npm test
+
+      - name: Verify current wheel
+        run: |
+          pip install build
+          python -m build
+          python <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import tarfile
+          wheels = list(Path("dist").glob("reqflow-*.whl"))
+          sdists = list(Path("dist").glob("reqflow-*.tar.gz"))
+          assert len(wheels) == 1, wheels
+          assert len(sdists) == 1, sdists
+          w = ZipFile(wheels[0]).namelist()
+          t = tarfile.open(sdists[0]).getnames()
+          for names in (w, t):
+              assert any(n.endswith("reqflow/gateway/ui/index.html") for n in names), names
+          assert any(n.endswith(".woff2") and "/gateway/ui/assets/" in n for n in w), w
+          PY
+          export WHEEL_PATH=$(python -c "from pathlib import Path; wheels=list(Path('dist').glob('reqflow-*.whl')); assert len(wheels) == 1, wheels; print(wheels[0])")
+          pip install "$WHEEL_PATH"
+          export EXPECTED_VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          cd "$RUNNER_TEMP"
+          python -c "import os, reqflow; from importlib.metadata import requires; from PIL import Image; deps=requires('reqflow') or []; assert reqflow.__version__ == os.environ['EXPECTED_VERSION']; assert any(dep.lower().startswith('pillow>=10.0') for dep in deps); print(reqflow.__version__, reqflow.__file__, Image.__file__)"
+          pip uninstall -y reqflow
+
+      - name: Install dependencies
+        run: |
+          pip install -e .
+          pip install pytest pytest-cov pytest-asyncio
+
+      - name: Guard extra-only test imports
+        run: python scripts/check_bare_ci_imports.py
+
+      - name: Run tests
+        run: |
+          python -m pytest tests/ evaluation/code_benchmark/tests/ -v --tb=short

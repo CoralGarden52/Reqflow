@@ -1,0 +1,38 @@
+name: Native sandbox
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      REQFLOW_HOME: ${{ runner.temp }}/reqflow-sandbox-test-home
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install Linux sandbox dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap libseccomp2 git
+          # Dedicated ephemeral CI runner only. Production hosts are never changed.
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Install test dependencies
+        run: python -m pip install -e ".[gateway]" pytest pytest-asyncio
+      - name: Test sandbox policy and native boundary
+        run: python -m pytest tests/tools/test_os_sandbox.py tests/tools/test_native_sandbox.py tests/cli/test_cli_sandbox_flag.py tests/gateway/test_sandbox_config.py -q --tb=short -o log_cli=false

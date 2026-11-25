@@ -1,0 +1,324 @@
+# -*- coding: utf-8 -*-
+"""
+@author: evelyn(2193436736@qq.com)
+@description: CLI self-management primitives.
+
+Lets the reqflow CLI (and the agent itself, via tools) inspect and modify its
+own runtime: self-upgrade the pip package, read/edit the unified config files
+(``~/.reqflow/config.yaml`` and ``~/.reqflow/.env``). These are the building
+blocks shared by the slash commands (human-facing) and the agent tools
+(conversation-facing) so both paths run identical logic.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+from reqflow.version import __version__
+from reqflow.config.profiles import (
+    load_global_config,
+    get_profile,
+    get_active_profile_name,
+    resolve_active_profile_name,
+    upsert_profile,
+    global_config_path,
+)
+from reqflow.cli.setup import _validate_profile
+
+# Keys whose leaf values must never be echoed back in clear text.
+# Match the whole key (or a `_api_key` / `_token` suffix), not a substring —
+# otherwise `compact_token_limit` is masked because it contains `token`.
+_SECRET_KEY_PATTERN = re.compile(
+    r"(?:^|_)(api_key|token|secret|password|passwd)$",
+    re.IGNORECASE,
+)
+
+
+def mask_secret(key: str, value: Any) -> Any:
+    """Mask a secret leaf; walk dicts/lists so nested ``api_key`` fields are masked too."""
+    if isinstance(value, dict):
+        return {k: mask_secret(k, v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [mask_secret(key, item) for item in value]
+    if value is None:
+        return value
+    if not _SECRET_KEY_PATTERN.search(str(key)):
+        return value
+    s = str(value)
+    if len(s) <= 8:
+        return "****"
+    return f"{s[:4]}...{s[-4:]}"
+
+
+# ==================== Self-upgrade ====================
+
+def get_current_version() -> str:
+    """Return the installed reqflow version string."""
+    return __version__
+
+
+def get_latest_version(timeout: float = 5.0) -> Optional[str]:
+    """Query PyPI for the latest published reqflow version.
+
+    Returns the version string, or None if the lookup fails (offline, etc.).
+    The failure is intentionally soft — the caller decides how to surface it.
+    """
+    url = "https://pypi.org/pypi/reqflow/json"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data.get("info", {}).get("version")
+    except Exception:
+        return None
+
+
+def _version_tuple(v: str) -> Tuple[int, ...]:
+    """Best-effort numeric version parse for comparison (e.g. '1.4.6' -> (1,4,6))."""
+    parts = []
+    for chunk in re.split(r"[._-]", v):
+        m = re.match(r"\d+", chunk)
+        parts.append(int(m.group()) if m else 0)
+    return tuple(parts)
+
+
+def is_upgrade_available(current: str, latest: Optional[str]) -> bool:
+    """True if ``latest`` is strictly newer than ``current``."""
+    if not latest:
+        return False
+    return _version_tuple(latest) > _version_tuple(current)
+
+
+def run_pip_upgrade(target: str = "reqflow", pre: bool = False) -> Tuple[int, str]:
+    """Run ``pip install -U`` for the target package in the current interpreter.
+
+    Returns ``(exit_code, combined_output)``. Output (stdout+stderr) is captured
+    and returned verbatim so callers can surface the real pip signal rather than
+    swallowing failures.
+    """
+    cmd = [sys.executable, "-m", "pip", "install", "-U", target]
+    if pre:
+        cmd.append("--pre")
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    output = (proc.stdout or "") + (proc.stderr or "")
+    return proc.returncode, output
+
+
+# ==================== config.yaml editing ====================
+
+def config_file_path() -> str:
+    """Absolute path of the unified config.yaml."""
+    return global_config_path()
+
+
+def read_config_summary(reveal_secrets: bool = False) -> Dict[str, Any]:
+    """Return a masked snapshot of the global config for display.
+
+    Secrets in profiles and the env block are masked unless ``reveal_secrets``.
+    Includes the top-level ``settings`` block (cron.enabled/cron.interval,
+    cli_markdown, etc. — see ``global_config.get_setting``/``set_setting``) so
+    callers (the `self_manage` tool's ``action='show'``) can answer questions
+    like "is the cron scheduler daemon on?" without a separate lookup.
+    """
+    config = load_global_config()
+    if not config:
+        return {}
+    snapshot: Dict[str, Any] = {}
+    snapshot["active_profile"] = get_active_profile_name(config)
+    profiles_out: Dict[str, Any] = {}
+    for name, profile in (config.get("profiles") or {}).items():
+        if not isinstance(profile, dict):
+            continue
+        profiles_out[name] = {
+            k: (v if reveal_secrets else mask_secret(k, v))
+            for k, v in profile.items()
+        }
+    snapshot["profiles"] = profiles_out
+    env_block = config.get("env")
+    if isinstance(env_block, dict):
+        snapshot["env"] = {
+            k: (v if reveal_secrets else mask_secret(k, v))
+            for k, v in env_block.items()
+        }
+    settings_block = config.get("settings")
+    if isinstance(settings_block, dict):
+        snapshot["settings"] = dict(settings_block)
+    return snapshot
+
+
+# Profile fields the agent is allowed to tune. api_key is editable too but is
+# masked on read; deleting required identity fields is blocked.
+_EDITABLE_PROFILE_FIELDS = {
+    "model_provider", "model_name", "base_url", "api_key",
+    "wire_api", "max_tokens", "temperature", "reasoning", "reasoning_effort", "top_p", "context_window",
+    "compact_token_limit",
+    "extra_body", "extra_headers",
+}
+
+# Values that are numeric on the model side; coerced from string input.
+_NUMERIC_FIELDS = {"max_tokens", "context_window", "compact_token_limit"}
+_FLOAT_FIELDS = {"temperature", "top_p"}
+# Raw passthrough dicts for endpoints whose tuning knobs don't map to a
+# standard OpenAI param (e.g. Hunyuan's taiji gateway wants reasoning_effort
+# inside extra_body.chat_template_kwargs). Set via a JSON object string.
+_JSON_FIELDS = {"extra_body", "extra_headers"}
+
+
+def _coerce_profile_value(field: str, value: str) -> Any:
+    """Coerce a string CLI/tool input into the right type for a profile field."""
+    if value == "" or value.lower() in ("none", "null"):
+        return None
+    if field in _NUMERIC_FIELDS:
+        return int(value)
+    if field in _FLOAT_FIELDS:
+        return float(value)
+    if field in _JSON_FIELDS:
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{field} must be a JSON object, e.g. '{{\"key\": \"value\"}}': {e}")
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{field} must be a JSON object (dict), got {type(parsed).__name__}.")
+        return parsed
+    return value
+
+
+def set_profile_field(
+    field: str,
+    value: str,
+    profile_name: Optional[str] = None,
+    *,
+    allow_active: bool = True,
+) -> Dict[str, Any]:
+    """Set a single field on a config.yaml profile (comment-preserving write).
+
+    Returns the updated (masked) profile dict. Raises ValueError on an
+    unknown/forbidden field so the caller surfaces a clear error.
+
+    ``allow_active=False`` refuses the profile currently in effect and requires
+    an explicit ``profile_name``. The agent-facing tool passes it: editing a
+    *stored* profile prepares a model for later, but editing the active one
+    changes which model this session bills to, and switching that is the user's
+    move (``/model <profile>``). The user's own commands leave the default on.
+    """
+    if field not in _EDITABLE_PROFILE_FIELDS:
+        raise ValueError(
+            f"Field '{field}' is not editable. Allowed: "
+            f"{', '.join(sorted(_EDITABLE_PROFILE_FIELDS))}"
+        )
+    # When the caller doesn't pin a profile, target the one actually in effect
+    # for the current work_dir (respecting any project-scoped override), NOT
+    # the global default. Otherwise the agent tool would happily edit some
+    # other profile while the user sees no change in their session.
+    active_name = resolve_active_profile_name(work_dir=os.getcwd())[0]
+    if not allow_active:
+        if not profile_name:
+            raise ValueError(
+                f"This is the profile in effect for the current session ('{active_name}'), "
+                f"so it is not editable here. Pass an explicit 'profile' to prepare a "
+                f"different one, or ask the user to switch with /model <profile> — "
+                f"changing the model this session runs on is theirs to do."
+            )
+        if profile_name == active_name:
+            raise ValueError(
+                f"Profile '{profile_name}' is the one in effect for the current session, "
+                f"so it is not editable here. Prepare a different profile, or ask the "
+                f"user to switch with /model <profile>."
+            )
+    if profile_name:
+        name = profile_name
+    else:
+        name = active_name
+    profile = dict(get_profile(name))
+    coerced = _coerce_profile_value(field, value)
+    if coerced is None:
+        profile.pop(field, None)
+    else:
+        profile[field] = coerced
+    # config.yaml is core: refuse to persist an invalid profile. Catches e.g.
+    # `/model set temperature 99` or `/model set base_url not-a-url`.
+    errors = _validate_profile(profile)
+    if errors:
+        raise ValueError("; ".join(errors))
+    upsert_profile(name, profile, make_active=False)
+    return {k: mask_secret(k, v) for k, v in get_profile(name).items()}
+
+
+# ==================== .env editing ====================
+
+def dotenv_path() -> str:
+    """Absolute path of the global .env file.
+
+    Read dynamically from reqflow.config rather than snapshotting at import
+    time, so the resolved path always reflects the authoritative source.
+    """
+    import reqflow.config as _cfg
+    return _cfg.REQFLOW_DOTENV_PATH
+
+
+def read_dotenv(reveal_secrets: bool = False) -> Dict[str, str]:
+    """Parse the global .env into a dict, masking secret-looking values."""
+    path = dotenv_path()
+    result: Dict[str, str] = {}
+    if not os.path.exists(path):
+        return result
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            result[key] = val if reveal_secrets else mask_secret(key, val)
+    return result
+
+
+def set_dotenv_var(key: str, value: Optional[str]) -> None:
+    """Upsert (or delete, if ``value`` is None) a key in the global .env file.
+
+    Preserves all other lines/comments. Creates the file (0o600) if missing.
+    Also updates ``os.environ`` so the change is live in-process.
+    """
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+        raise ValueError(f"Invalid env var name: {key!r}")
+    path = dotenv_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lines: List[str] = []
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+
+    new_line = None if value is None else f'{key}="{value}"\n'
+    found = False
+    out: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            existing_key = stripped.partition("=")[0].strip()
+            if existing_key == key:
+                found = True
+                if new_line is not None:
+                    out.append(new_line)
+                continue  # delete -> drop the line
+        out.append(line)
+    if not found and new_line is not None:
+        if out and not out[-1].endswith("\n"):
+            out[-1] = out[-1] + "\n"
+        out.append(new_line)
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(out)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+    # Make it live immediately for the running process.
+    if value is None:
+        os.environ.pop(key, None)
+    else:
+        os.environ[key] = value

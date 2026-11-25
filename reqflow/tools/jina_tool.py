@@ -1,0 +1,300 @@
+# -*- coding: utf-8 -*-
+"""
+@author:evelyn(2193436736@qq.com)
+@description:
+Jina 有2个功能：
+1）Jina Reader, 从URL获取内容，输出markdown格式的网页内容
+2）Jina Search, 输出查询query，结合Reader的检索结果，输出markdown格式的检索网页内容，用于LLM做RAG。
+    如：苹果的最新产品是啥？ -> ## 苹果的最新产品是Apple Intelligence，iOS 18。
+"""
+import asyncio
+import hashlib
+import os
+import json
+from os import getenv
+from urllib.parse import urlparse
+from typing import Optional, cast, List, Union
+
+import httpx
+
+from reqflow.model.base import Model
+from reqflow.model.openai.chat import OpenAIChat
+from reqflow.tools.base import Tool
+from reqflow.utils.log import logger
+
+EXTRACT_PROMPT = """Please process the following webpage content and user goal to extract relevant information:
+
+## **Webpage Content**
+{webpage_content}
+
+## **User Goal**
+{goal}
+
+## **Task Guidelines**
+1. **Content Scanning for Rational**: Locate the **specific sections/data** directly related to the user's goal within the webpage content
+2. **Key Extraction for Evidence**: Identify and extract the **most relevant information** from the content, you never miss any important information, output the **full original context** of the content as far as possible, it can be more than three paragraphs.
+3. **Summary Output for Summary**: Organize into a concise paragraph with logical flow, prioritizing clarity and judge the contribution of the information to the goal.
+
+**Final Output Format using JSON format has "rational", "evidence", "summary" feilds**
+
+json的value值的输出语言需要跟【Webpage Content】一致。
+"""
+
+
+class JinaTool(Tool):
+    def __init__(
+            self,
+            api_key: Optional[str] = None,
+            jina_reader: bool = True,
+            jina_search: bool = False,
+            jina_reader_by_goal: bool = True,
+            work_dir: str = None,
+            llm: Optional[Model] = None,
+            extract_prompt: str = EXTRACT_PROMPT,
+            model_name: str = "gpt-4o-mini"
+    ):
+        super().__init__(name="jina_tool")
+        self.api_key = api_key or getenv("JINA_API_KEY")
+        self.work_dir = work_dir or os.path.curdir
+        self.llm = llm
+        self.model_name = model_name
+        self.extract_prompt = extract_prompt
+        if self.api_key:
+            logger.debug(f"Use JINA_API_KEY: {'*' * 10 + self.api_key[-4:]}")
+
+        if jina_reader:
+            self.register(self.jina_url_reader)
+        if jina_reader_by_goal:
+            self.register(self.jina_url_reader_by_goal)
+        if jina_search:
+            self.register(self.jina_search, concurrency_safe=True, is_read_only=True)
+
+    def update_llm(self) -> None:
+        if self.llm is None:
+            self.llm = OpenAIChat(id=self.model_name)
+
+    def _get_headers(self) -> dict:
+        headers = {}
+
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _trim_content(self, content: str, limit_len: int = 8000) -> str:
+        """Trim to the maximum allowed length."""
+        if len(content) > limit_len:
+            truncated = content[: limit_len]
+            return truncated + "... (content truncated)"
+        return content
+
+    @staticmethod
+    def _generate_file_name_from_url(url: str, max_length=32) -> str:
+        """Get file name with hash suffix"""
+        url_bytes = url.encode("utf-8")
+        hash = hashlib.blake2b(url_bytes).hexdigest()[:16]
+        parsed_url = urlparse(url)
+        prefix = parsed_url.netloc
+        file_name = f"{prefix}_{hash}"
+        if len(file_name) > max_length:
+            file_name = file_name[:max_length]
+        return file_name
+
+    async def jina_url_reader(self, url: str, limit_len: int = 8000) -> str:
+        """Reads a URL and returns the html text content using Jina Reader API.
+
+        Args:
+            url: str, The URL to read.
+            limit_len: int, url page content limit char length, default: 8000
+
+        Returns:
+            str, JSON string with url, content (Markdown format), and save_path.
+        """
+        content = ''
+        save_path = ''
+        error = ''
+        try:
+            data = {'url': url}
+            async with httpx.AsyncClient() as client:
+                response = await client.post('https://r.jina.ai/', headers=self._get_headers(), json=data)
+                response.raise_for_status()
+                content = response.text
+        except Exception as e:
+            error = f"Error reading URL: {str(e)}"
+            logger.error(error)
+
+        if content:
+            filename = self._generate_file_name_from_url(url)
+            save_path = os.path.realpath(os.path.join(str(self.work_dir), filename))
+            os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, self._write_file, save_path, content)
+            logger.debug(f"Url: {url}, saved content to: {save_path}")
+
+        result = {
+            "url": url,
+            "content": self._trim_content(content, limit_len) if content else "",
+            "save_path": save_path,
+        }
+        if error:
+            result["error"] = error
+        return json.dumps(result, ensure_ascii=False)
+
+    async def jina_search_single_query(self, query: str) -> str:
+        """Performs a web search using Jina Search API and returns the search content.
+
+        Args:
+            query (str): The query to search for.
+
+        Returns:
+            str: The results of the search.
+        """
+        query = query.strip()
+        url = f'https://s.jina.ai/{query}'
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.get(url, headers=self._get_headers())
+                response.raise_for_status()
+                content = response.text
+            result = self._trim_content(content)
+            logger.debug(f"Search query: {query}, results top300 chars:\n{result[:300]}")
+        except Exception as e:
+            msg = f"Error performing search: {str(e)}"
+            logger.error(msg)
+            result = msg
+        return result
+
+    async def jina_search(self, queries: Union[List[str], str]) -> str:
+        """
+        Performs web searches for one or more queries using Jina Search API and returns the combined search content.
+
+        Args:
+            queries: List of queries to search for.
+        Returns:
+            str: Combined results of the searches or an error message.
+        """
+        if isinstance(queries, str):
+            queries = [queries]
+
+        all_results = {}
+        for i, query in enumerate(queries, 1):
+            res = await self.jina_search_single_query(query)
+            all_results[query] = res
+        return json.dumps(all_results, ensure_ascii=False)
+
+    async def _llm_call(self, messages: list) -> str:
+        """Make an LLM call via run_in_executor (sync OpenAI client)."""
+        self.llm = cast(Model, self.llm)
+        loop = asyncio.get_running_loop()
+        response = await loop.run_in_executor(
+            None,
+            lambda: self.llm.get_client().chat.completions.create(
+                model=self.model_name, messages=messages
+            )
+        )
+        return response.choices[0].message.content
+
+    async def jina_url_reader_by_goal(self, urls: Union[List[str], str], goal: str) -> str:
+        """
+        Visit webpage URLs and extract useful information. Use this tool after searching to get detailed content from web pages.
+        This function reads one or more URLs and extracts information relevant to your goal.
+
+        Args:
+            urls: URL string or list of URLs to visit (from search results).
+            goal: What information you want to extract from the pages (e.g., the original question or specific facts needed).
+
+        Returns:
+            str, JSON string with goal, urls, and extracted information for each URL.
+        """
+        self.update_llm()
+        all_url_results = []
+        if isinstance(urls, str):
+            urls = [urls]
+
+        for i, url in enumerate(urls, 1):
+            logger.debug(f"Processing URL {i}/{len(urls)}: {url}")
+            reader_result = await self.jina_url_reader(url, 95000)
+            reader_data = json.loads(reader_result)
+            content = reader_data.get("content", "")
+
+            url_result = {
+                "url": url,
+                "evidence": "",
+                "summary": "",
+                "error": ""
+            }
+
+            if content:
+                messages = [{"role": "user", "content": self.extract_prompt.format(webpage_content=content, goal=goal)}]
+                raw = await self._llm_call(messages)
+                summary_retries = 3
+                while len(raw) < 10 and summary_retries >= 0:
+                    truncate_length = int(0.7 * len(content)) if summary_retries > 0 else 25000
+                    status_msg = (
+                        f"[visit] Summary url[{url}] "
+                        f"attempt {3 - summary_retries + 1}/3, "
+                        f"content length: {len(content)}, "
+                        f"truncating to {truncate_length} chars"
+                    ) if summary_retries > 0 else (
+                        f"[visit] Summary url[{url}] failed after 3 attempts, "
+                        f"final truncation to 25000 chars"
+                    )
+                    logger.debug(status_msg)
+                    content = content[:truncate_length]
+                    extraction_prompt = self.extract_prompt.format(
+                        webpage_content=content,
+                        goal=goal
+                    )
+                    messages = [{"role": "user", "content": extraction_prompt}]
+                    raw = await self._llm_call(messages)
+                    summary_retries -= 1
+
+                parse_retry_times = 2
+                if isinstance(raw, str):
+                    raw = raw.replace("```json", "").replace("```", "").strip()
+                while parse_retry_times < 3:
+                    try:
+                        raw = json.loads(raw)
+                        break
+                    except:
+                        raw = await self._llm_call(messages)
+                        parse_retry_times += 1
+
+                if parse_retry_times >= 3:
+                    url_result["error"] = "The webpage content could not be processed."
+                else:
+                    url_result["evidence"] = str(raw.get("evidence", ""))
+                    url_result["summary"] = str(raw.get("summary", ""))
+
+                if len(url_result["evidence"]) < 10 and len(url_result["summary"]) < 10 and summary_retries < 0:
+                    logger.warning("[visit] Could not generate valid summary after maximum retries")
+                    url_result["error"] = "Failed to read page after maximum retries"
+            else:
+                url_result["error"] = reader_data.get("error", "The webpage content could not be accessed.")
+
+            all_url_results.append(url_result)
+
+        result = {
+            "goal": goal,
+            "urls": urls,
+            "results": all_url_results
+        }
+        final_result = json.dumps(result, ensure_ascii=False)
+        logger.debug(f"Final combined result length: {len(final_result)} characters, top 500 chars:\n{final_result[:500]}")
+        return final_result
+
+    @staticmethod
+    def _write_file(path: str, content: str) -> None:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(content)
+
+
+if __name__ == '__main__':
+    import asyncio
+
+    os.environ["JINA_API_KEY"] = ''
+    m = JinaTool()
+
+    url = 'https://www.jpmorgan.com/insights/global-research/economy/china-economy-cn#section-header#0'
+    goal = "中国政府将如何应对经济增长"
+    print(asyncio.run(m.jina_url_reader_by_goal([url], goal)))

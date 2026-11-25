@@ -1,0 +1,16 @@
+{
+  "text": "Theme\nAuto\nLight\nDark\nPrevious topic\nNetworking and Interprocess Communication\nNext topic\nRunners\nThis page\nReport a bug\nImprove this page\nShow source\nNavigation\nindex\nmodules |\nnext |\nprevious |\nPython »\n3.15.2 documentation »\nThe Python standard library »\nNetworking and Interprocess Communication »\nasyncio — Asynchronous I/O\n|\nTheme\nAuto\nLight\nDark\n|\nasyncio — Asynchronous I/O¶\nHello World!\nimport asyncio\nasync def main():\nprint('Hello ...')\nawait asyncio.sleep(1)\nprint('... World!')\nasyncio.run(main())\nasyncio is a library to write concurrent code using\nthe async/await syntax.\nasyncio is used as a foundation for multiple Python asynchronous\nframeworks that provide high-performance network and web-servers,\ndatabase connection libraries, distributed task queues, etc.\nasyncio is often a perfect fit for IO-bound and high-level\nstructured network code.\nSee also\nA conceptual overview of asyncio\nExplanation of the fundamentals of asyncio.\nasyncio provides a set of high-level APIs to:\nrun Python coroutines concurrently and\nhave full control over their execution;\nperform network IO and IPC;\ncontrol subprocesses;\ndistribute tasks via queues;\nsynchronize concurrent code;\nFor introspection, asyncio provides APIs and tools for:\ninspecting the async call graph of tasks and futures;\ninspecting tasks in another running Python process with\ncommand-line tools;\nAdditionally, there are low-level APIs for\nlibrary and framework developers to:\ncreate and manage event loops, which\nprovide asynchr",
+  "text_truncated": true,
+  "sources": [
+    {
+      "url": "https://docs.python.org/3/library/asyncio.html",
+      "title": "asyncio — Asynchronous I/O — Python 3.15.2 documentation",
+      "excerpt": "Theme\nAuto\nLight\nDark\nPrevious topic\nNetworking and Interprocess Communication\nNext topic\nRunners\nThis page\nReport a bug\nImprove this page\nShow source\nNavigation\nindex\nmodules |\nnext |\nprevious |\nPython »\n3.15.2 documentation »\nThe Python standard library »\nNetworking and Interprocess Communication »\nasyncio — Asynchronous I/O\n|\nTheme\nAuto\nLight\nDark\n|\nasyncio — Asynchronous I/O¶\nHello World!\nimpo",
+      "retrieved_at": "2026-11-03T12:28:35.851792+00:00"
+    }
+  ],
+  "retrieved_at": "2026-11-03T12:28:35.851792+00:00",
+  "response_sha256": "f4f2b7ffd9e807af177d6525eca3ff371fada263b8374a4094fcf42ebcbd6870",
+  "response_bytes": 25411,
+  "untrusted_content": true
+}

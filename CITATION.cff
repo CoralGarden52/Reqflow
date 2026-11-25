@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+authors:
+- family-names: "Xu"
+  given-names: "Ming"
+  orcid: "https://orcid.org/0000-0003-3402-7159"
+title: "ReqFlow: A Human-Centric Framework for Large Language Model Agent Workflows"
+url: "https://github.com/shibing624/reqflow"
+date-released: 2026-10-15
+version: 1.4.17
+preferred-citation:
+  type: article
+  title: "When Self-Evolution Backfires: Pre-Commit Gating against Skill Contamination in LLM Agents"
+  authors:
+  - family-names: "Shang"
+    given-names: "Linfang"
+  - family-names: "Xu"
+    given-names: "Ming"
+    orcid: "https://orcid.org/0000-0003-3402-7159"
+  - family-names: "Sun"
+    given-names: "Yiding"
+  - family-names: "Xia"
+    given-names: "Tianle"
+  - family-names: "Hu"
+    given-names: "Lingxiang"
+  - family-names: "Xu"
+    given-names: "Lan"
+  - family-names: "Zheng"
+    given-names: "Ning"
+  year: 2026
+  url: "https://arxiv.org/abs/2608.05810"
+  identifiers:
+  - type: other
+    value: "arXiv:2608.05810"
+    description: "arXiv preprint"

@@ -1,0 +1,440 @@
+"""Feishu multi-member discussion -> isolated agents -> review -> durable state."""
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+
+from reqflow.gateway import auth, deps
+from reqflow.gateway.channels.base import ChannelType, Message
+from reqflow.gateway.channels.feishu import FeishuChannel
+from reqflow.gateway.routes.projects import router
+from reqflow.projects.governance import GovernanceRunner
+from reqflow.projects.models import ProjectError, Proposal
+from reqflow.projects.service import ProjectService
+from reqflow.projects.store import ProjectStore
+
+
+@pytest.fixture
+def store(tmp_path):
+    return ProjectStore(tmp_path / "projects.sqlite3")
+
+
+@pytest.fixture
+def project(store):
+    project = store.create_project("owner", "登录项目")
+    pid = project["project_id"]
+    for name, external in (("产品同学", "ou_product"), ("开发同学", "ou_dev"), ("测试同学", "ou_qa")):
+        member = store.add_member(pid, "owner", {"display_name": name, "role": "member", "account_id": None})
+        store.bind_identity(pid, "owner", member["member_id"], "cli_test", external)
+    store.bind_identity(pid, "owner", project["members"][0]["member_id"], "cli_test", "ou_owner")
+    store.bind_channel(pid, "owner", "cli_test", "oc_group")
+    return pid
+
+
+def message(text, sender="ou_product", mid="om_1", chat="oc_group", mention=False):
+    return Message(ChannelType.FEISHU, chat, sender, sender, text, mid, timestamp=1700000000,
+                   metadata={"tenant_key": "cli_test", "chat_type": "group", "bot_mentioned": mention})
+
+
+class FakeModel:
+    """Implements the production model response contract, without external requests."""
+    instances = []
+
+    def __init__(self):
+        self.tools = None
+        self.functions = {}
+        self.run_tools = False
+        self.instances.append(self)
+
+    async def response(self, messages):
+        assert not self.tools
+        assert not self.run_tools
+        payload = json.loads(messages[1].content)
+        refs = [m["message_id"] for m in payload.get("messages", [])]
+        if "discussion_summaries" in payload:
+            grouped = {}
+            for part in payload["discussion_summaries"]:
+                for item in part["items"]:
+                    if item["kind"] not in grouped:
+                        grouped[item["kind"]] = item
+                    else:
+                        previous = grouped[item["kind"]]
+                        previous["source_refs"] = list(dict.fromkeys(previous["source_refs"] + item["source_refs"]))
+            items = list(grouped.values())
+        elif "analyses" in payload:
+            items = [item for part in payload["analyses"] for role in ("requirement", "dependency", "risk")
+                     for item in part[role]["items"]]
+        else:
+            role = "risk" if "只提出 risk" in messages[0].content else (
+                "dependency" if "只提出 dependency" in messages[0].content else "requirement")
+            items = [{"kind": role, "after": {"title": {"requirement": "连续失败五次锁定账户",
+                "dependency": "登录接口依赖风控服务", "risk": "锁定后的恢复流程待确认"}[role]},
+                "reason": "成员讨论提出", "source_refs": refs}]
+        return SimpleNamespace(content=json.dumps({"summary": "产品、开发、测试的意见已整理；锁定策略和恢复流程待审批。",
+                                                    "items": items}, ensure_ascii=False))
+
+
+async def drain(service):
+    tasks = [*service._tasks.values(), *service._notifications]
+    if tasks:
+        await asyncio.gather(*tasks)
+
+
+@pytest.mark.asyncio
+async def test_three_members_full_flow_and_restart(store, project):
+    manager = MagicMock(send=AsyncMock(return_value=True))
+    service = ProjectService(store, manager, GovernanceRunner(store, FakeModel))
+    for msg in [message("连续失败五次锁定账户"), message("接口需要接入风控服务", "ou_dev", "om_2"),
+                message("补充恢复流程和边界测试", "ou_qa", "om_3")]:
+        assert await service.handle(msg)
+    assert store.collection(project, "owner", "runs") == []
+    assert store.state(project, "owner")["objects"] == []
+    trigger = message("/reqflow 整理大家的意见", "ou_owner", "om_4")
+    await service.handle(trigger)
+    await service.handle(trigger)
+    await drain(service)
+    runs = store.collection(project, "owner", "runs")
+    assert len(runs) == 1
+    assert runs[0]["status"] == "succeeded"
+    detail = store.get_run(project, "owner", runs[0]["run_id"])
+    assert {call["role"] for call in detail["calls"]} == {"requirement", "dependency", "risk", "main"}
+    assert all(call["status"] == "succeeded" for call in detail["calls"])
+    context = json.loads(detail["context"])
+    assert {m["sender_id"] for m in context["messages"]} == {"ou_owner", "ou_product", "ou_dev", "ou_qa"}
+    assert len(store.inbox(project, "owner")["messages"]) == 4
+    assert store.state(project, "owner")["version"] == 0
+    change = store.collection(project, "owner", "change_sets")[0]
+    assert change["status"] == "pending_review"
+    result = store.review(project, "owner", change["change_set_id"], "approve", change["snapshot_hash"], "确认")
+    assert result["state_version"] == 1
+    store.review(project, "owner", change["change_set_id"], "approve", change["snapshot_hash"], "重投")
+    reopened = ProjectStore(store.path)
+    state = reopened.state(project, "owner")
+    assert state["version"] == 1
+    assert {o["kind"] for o in state["objects"]} == {"requirement", "dependency", "risk"}
+    assert len(reopened.collection(project, "owner", "history")) == 3
+    manager.send.assert_awaited_once()
+    assert manager.send.call_args.kwargs["reply_to"] == "om_4"
+    assert "尚未生效" in manager.send.call_args.args[2]
+
+
+@pytest.mark.asyncio
+async def test_unmapped_and_plain_at_text_cannot_start_agent(store, project):
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)))
+    await service.handle(message("@ReqFlow 整理一下"))
+    await service.handle(message("/reqflow 整理", "ou_stranger", "om_2"))
+    await service.handle(message("另一个机器人被提及", "ou_product", "om_3"))
+    await service.handle(message("/reqflowx 不是命令", mid="om_4"))
+    assert len(store.inbox(project, "owner")["messages"]) == 4
+    assert store.collection(project, "owner", "runs") == []
+    assert store.inbox(project, "owner", unmapped=True)["messages"][0]["sender_id"] == "ou_stranger"
+
+
+@pytest.mark.asyncio
+async def test_failed_model_keeps_inbox_and_cursor_retryable(store, project):
+    class FailingModel:
+        async def response(self, messages):
+            raise RuntimeError("provider unavailable")
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, FailingModel))
+    await service.handle(message("/reqflow 整理", "ou_owner"))
+    await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "failed"
+    assert store.detail(project, "owner")["memory"] is None
+    assert len(store.inbox(project, "owner")["messages"]) == 1
+    service.runner = GovernanceRunner(store, FakeModel)
+    service.retry(project, "owner", run["run_id"])
+    await drain(service)
+    assert store.get_run(project, "owner", run["run_id"])["status"] == "succeeded"
+    assert len(store.collection(project, "owner", "change_sets")) == 1
+
+
+@pytest.mark.asyncio
+async def test_messages_during_run_wait_for_next_cutoff(store, project):
+    entered, proceed = asyncio.Event(), asyncio.Event()
+
+    class PausingRunner:
+        async def analyze(self, run_id, context):
+            entered.set()
+            await proceed.wait()
+            return Proposal(summary="本次消息已整理")
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), PausingRunner())
+    await service.handle(message("/reqflow 整理", "ou_owner"))
+    await entered.wait()
+    await service.handle(message("运行期间补充的新需求", "ou_dev", "om_later"))
+    proceed.set()
+    await drain(service)
+    memory = store.detail(project, "owner")["memory"]
+    assert memory["cursor"] == 1
+    run = store.enqueue(project, "owner", "继续整理", "next")
+    assert [m["content"] for m in store.begin_run(run["run_id"])["messages"]] == ["运行期间补充的新需求"]
+
+
+def test_group_and_project_binding_conflicts_are_atomic(store, project):
+    other = store.create_project("other", "其他项目")["project_id"]
+    store.bind_channel(other, "other", "cli_test", "oc_other")
+    with pytest.raises(ProjectError, match="绑定"):
+        store.bind_channel(project, "owner", "cli_test", "oc_other")
+    assert store.detail(project, "owner")["binding"]["channel_id"] == "oc_group"
+    with pytest.raises(ProjectError):
+        store.bind_channel(other, "other", "cli_test", "oc_group")
+    with pytest.raises(ProjectError):
+        store.state(project, "other")
+
+
+def create_proposal(store, project, key="test"):
+    store.ingest(message("需要登录锁定", mid=key), "")
+    run = store.enqueue(project, "owner", "整理", key)
+    context = store.begin_run(run["run_id"])
+    proposal = Proposal.model_validate({"summary": "待确认", "items": [{"kind": "requirement",
+        "after": {"title": "登录锁定"}, "reason": "讨论提出", "source_refs": [context["messages"][0]["message_id"]]}]})
+    result = store.save_result(run["run_id"], context, proposal)
+    return next(c for c in store.collection(project, "owner", "change_sets") if c["change_set_id"] == result["change_set_id"])
+
+
+def test_only_project_manager_can_approve_and_stale_proposals_rejected(store, project):
+    store.add_member(project, "owner", {"display_name": "只读成员", "role": "member", "account_id": "viewer"})
+    first = create_proposal(store, project)
+    second = create_proposal(store, project, "second")
+    with pytest.raises(ProjectError):
+        store.review(project, "viewer", first["change_set_id"], "approve", first["snapshot_hash"], "")
+    with pytest.raises(ProjectError):
+        store.review(project, "outsider", first["change_set_id"], "approve", first["snapshot_hash"], "")
+    with pytest.raises(ProjectError):
+        store.review(project, "owner", first["change_set_id"], "approve", "0" * 64, "")
+    store.review(project, "owner", first["change_set_id"], "approve", first["snapshot_hash"], "")
+    with pytest.raises(ProjectError, match="过期"):
+        store.review(project, "owner", second["change_set_id"], "approve", second["snapshot_hash"], "")
+    assert store.state(project, "owner")["version"] == 1
+
+
+def test_agent_cannot_forge_source_or_write_files(store, project):
+    store.ingest(message("真实讨论"), "")
+    run = store.enqueue(project, "owner", "整理", "once")
+    context = store.begin_run(run["run_id"])
+    bad = {"summary": "伪造", "items": [{"kind": "requirement", "after": {"title": "伪造"},
+           "reason": "伪造", "source_refs": ["msg_outside_project"]}]}
+    with pytest.raises(ProjectError, match="引用"):
+        store.save_result(run["run_id"], context, Proposal.model_validate(bad))
+    with pytest.raises(ValueError):
+        Proposal.model_validate({"summary": "写文件", "file_patches": [{"path": "../../etc"}]})
+    assert store.state(project, "owner")["objects"] == []
+    assert store.detail(project, "owner")["memory"] is None
+
+
+@pytest.mark.asyncio
+async def test_project_group_does_not_reach_personal_agent_or_terminal(store, project, monkeypatch):
+    from reqflow.gateway.main import _handle_channel_message
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)))
+    bridge = MagicMock(handle=AsyncMock())
+    monkeypatch.setattr(deps, "project_service", service)
+    monkeypatch.setattr(deps, "peer_bridge", bridge)
+    await _handle_channel_message(message("@list 不是给终端的指令"))
+    await _handle_channel_message(message("未绑定群里的普通消息", chat="oc_unbound"))
+    bridge.handle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_missing_project_service_does_not_acknowledge_group_messages(monkeypatch):
+    from reqflow.gateway.main import _handle_channel_message
+
+    monkeypatch.setattr(deps, "project_service", None)
+    with pytest.raises(RuntimeError, match="not acknowledged"):
+        await _handle_channel_message(message("数据库还未就绪"))
+
+
+def event(text="普通讨论", mention_id=None, user="ou_product", message_type="text"):
+    mentions = [SimpleNamespace(key="@_user_1", name="ReqFlow", id=SimpleNamespace(open_id=mention_id))] if mention_id else []
+    msg = SimpleNamespace(chat_type="group", chat_id="oc_group", message_id="om_event", message_type=message_type,
+                          content=json.dumps({"text": text}), mentions=mentions, create_time="1700000000000")
+    sender = SimpleNamespace(sender_type="user", sender_id=SimpleNamespace(open_id=user, user_id=None), tenant_key="tenant")
+    return SimpleNamespace(event=SimpleNamespace(message=msg, sender=sender))
+
+
+@pytest.mark.asyncio
+async def test_feishu_native_mentions_open_id_allowlists_and_metadata():
+    channel = FeishuChannel(app_id="cli_test", allowed_users=["ou_owner"], allowed_groups=["oc_group"])
+    channel.bot_open_id = "ou_bot"
+    channel._main_loop = asyncio.get_running_loop()
+    handler = AsyncMock()
+    channel.set_handler(handler)
+    await asyncio.to_thread(channel._on_message, event("@_user_1 整理", "ou_bot"))
+    msg = handler.call_args.args[0]
+    assert msg.sender_id == "ou_product"
+    assert msg.metadata["bot_mentioned"]
+    assert not msg.metadata["trigger_allowed"]
+    assert msg.metadata["tenant_key"] == "cli_test"
+    assert msg.timestamp == 1700000000
+    await asyncio.to_thread(channel._on_message, event("@_user_1 整理", "ou_other_bot", "ou_owner"))
+    assert not handler.call_args.args[0].metadata["bot_mentioned"]
+    handler.reset_mock()
+    channel.allowed_groups = ["oc_other"]
+    await asyncio.to_thread(channel._on_message, event())
+    handler.assert_not_awaited()
+
+
+def test_rich_text_preserves_member_content():
+    assert FeishuChannel._message_text("post", {"zh_cn": {"title": "需求补充", "content": [[
+        {"tag": "text", "text": "锁定30分钟"}, {"tag": "a", "text": "参考文档"}]]}}) == "需求补充\n锁定30分钟参考文档"
+
+
+@pytest.fixture
+def client(store, monkeypatch):
+    service = ProjectService(store, MagicMock())
+    monkeypatch.setattr(deps, "project_service", service)
+    app = FastAPI()
+    app.middleware("http")(auth.token_middleware)
+
+    @app.exception_handler(ProjectError)
+    async def error(request: Request, exc: ProjectError):
+        return JSONResponse({"detail": str(exc)}, exc.status)
+
+    app.include_router(router)
+    return TestClient(app)
+
+
+def test_api_project_membership_validation_and_csrf_gate(client, store, monkeypatch):
+    created = client.post("/api/projects", json={"name": "飞书项目"})
+    assert created.status_code == 201
+    pid = created.json()["project_id"]
+    assert client.get(f"/api/projects/{pid}/state").json() == {"version": 0, "objects": []}
+    assert client.post("/api/projects", json={"name": "   "}).status_code == 422
+    other = store.create_project("other_account", "隔离项目")["project_id"]
+    assert client.get(f"/api/projects/{other}").status_code == 403
+    monkeypatch.setenv("GATEWAY_AUTH", "true")
+    assert client.get(f"/api/projects/{pid}/inbox").status_code == 401
+
+
+def test_failed_running_work_is_visible_after_restart(store, project):
+    store.ingest(message("/reqflow 整理", "ou_owner"), "command")
+    run = store.collection(project, "owner", "runs")[0]
+    store.begin_run(run["run_id"])
+    reopened = ProjectStore(store.path)
+    assert reopened.recover() == []
+    assert reopened.get_run(project, "owner", run["run_id"])["status"] == "failed"
+    assert reopened.retry(project, "owner", run["run_id"])["status"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_long_discussion_is_chunked_and_merged_without_losing_messages(store, project):
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, FakeModel))
+    for index in range(21):
+        await service.handle(message(f"第{index}位成员的讨论：" + "补充验收" * 1800, mid=f"om_long_{index}"))
+    await service.handle(message("/reqflow 整理全部讨论", "ou_owner", "om_trigger"))
+    await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "succeeded", run["error"]
+    trace = store.get_run(project, "owner", run["run_id"])
+    assert len(trace["calls"]) > 4
+    inbox_ids = {m["message_id"] for m in store.inbox(project, "owner")["messages"]}
+    snapshot = json.loads(store.collection(project, "owner", "change_sets")[0]["snapshot"])
+    assert {ref for item in snapshot["items"] for ref in item["source_refs"]} == inbox_ids
+    assert store.detail(project, "owner")["memory"]["cursor"] == 22
+
+
+def test_retry_of_old_run_cannot_overwrite_newer_discussion_memory(store, project):
+    store.ingest(message("较早讨论"), "")
+    old = store.enqueue(project, "owner", "先整理", "old")
+    store.begin_run(old["run_id"])
+    store.fail_run(old["run_id"], "暂时失败")
+    store.ingest(message("较新讨论", mid="om_new"), "")
+    new = store.enqueue(project, "owner", "新整理", "new")
+    new_context = store.begin_run(new["run_id"])
+    store.save_result(new["run_id"], new_context, Proposal(summary="较新的记忆"))
+    store.retry(project, "owner", old["run_id"])
+    old_context = store.begin_run(old["run_id"])
+    assert [m["content"] for m in old_context["messages"]] == ["较早讨论"]
+    assert old_context["memory"] is None
+    store.save_result(old["run_id"], old_context, Proposal(summary="较早的记忆"))
+    memory = store.detail(project, "owner")["memory"]
+    assert memory["cursor"] == 2
+    assert memory["summary"] == "较新的记忆"
+
+
+def test_inbox_source_lookup_and_identity_mapping_are_idempotent(store, project):
+    store.ingest(message("可定位的消息"), "")
+    row = store.inbox(project, "owner")["messages"][0]
+    assert store.inbox(project, "owner", search=row["message_id"])["messages"][0]["content"] == "可定位的消息"
+    assert store.inbox(project, "owner", search="ou_product")["messages"][0]["message_id"] == row["message_id"]
+    owner = store.detail(project, "owner")["members"][0]
+    store.bind_identity(project, "owner", owner["member_id"], "cli_test", "ou_owner")
+    store.bind_identity(project, "owner", owner["member_id"], "cli_test", "ou_owner")
+
+
+@pytest.mark.asyncio
+async def test_unbound_group_hint_only_on_explicit_call_and_no_agent(store):
+    manager = MagicMock(send=AsyncMock(return_value=True))
+    service = ProjectService(store, manager)
+    await service.handle(message("普通讨论", chat="oc_new"))
+    await service.handle(message("@_user_1 如何绑定", chat="oc_new", mid="om_at", mention=True))
+    await drain(service)
+    manager.send.assert_awaited_once()
+    assert "oc_new" in manager.send.call_args.args[2]
+    assert "cli_test" in manager.send.call_args.args[2]
+    assert not service._tasks
+
+
+@pytest.mark.asyncio
+async def test_sdk_callback_propagates_durable_ingest_failures():
+    channel = FeishuChannel(app_id="cli_test", allowed_users=[], allowed_groups=[])
+    channel._main_loop = asyncio.get_running_loop()
+    channel.set_handler(AsyncMock(side_effect=RuntimeError("database unavailable")))
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await asyncio.to_thread(channel._on_message, event())
+
+
+@pytest.mark.asyncio
+async def test_real_lark_sdk_reply_builder_targets_original_message():
+    from reqflow.gateway.channels import feishu
+
+    await asyncio.to_thread(feishu._ensure_lark_sdk)
+    channel = FeishuChannel(app_id="cli_test", allowed_users=[], allowed_groups=[])
+    client = MagicMock()
+    client.im.v1.message.reply.return_value.success.return_value = True
+    channel._client = client
+    assert await channel.send("oc_group", "整理完成" * 1500, reply_to="om_original")
+    assert client.im.v1.message.reply.call_count == 2
+    for call in client.im.v1.message.reply.call_args_list:
+        request = call.args[0]
+        assert request.paths["message_id"] == "om_original"
+        assert json.loads(request.body.content)["text"]
+    client.im.v1.message.create.assert_not_called()
+
+
+def test_update_and_delete_apply_only_approved_snapshots(store, project):
+    change = create_proposal(store, project)
+    store.review(project, "owner", change["change_set_id"], "approve", change["snapshot_hash"], "")
+    target = store.state(project, "owner")["objects"][0]["object_id"]
+    for index, operation in enumerate(("update", "delete")):
+        run = store.enqueue(project, "owner", operation, f"mutate-{index}")
+        context = store.begin_run(run["run_id"])
+        item = {"kind": "requirement", "operation": operation, "target_ref": target,
+                "after": {"title": "更新后的登录锁定"} if operation == "update" else None,
+                "reason": "已确认变更范围", "source_refs": [context["messages"][0]["message_id"]]}
+        result = store.save_result(run["run_id"], context, Proposal.model_validate({"summary": "待审批", "items": [item]}))
+        proposal = next(c for c in store.collection(project, "owner", "change_sets") if c["change_set_id"] == result["change_set_id"])
+        assert len(store.state(project, "owner")["objects"]) == 1
+        store.review(project, "owner", proposal["change_set_id"], "approve", proposal["snapshot_hash"], "")
+    assert store.state(project, "owner") == {"version": 3, "objects": []}
+    assert len(store.collection(project, "owner", "history")) == 3
+
+
+def test_unconfirmed_group_reply_is_visible_after_restart(store, project):
+    store.ingest(message("/reqflow 整理", "ou_owner"), "command")
+    run = store.collection(project, "owner", "runs")[0]
+    context = store.begin_run(run["run_id"])
+    store.save_result(run["run_id"], context, Proposal(summary="分析已保存，回复还未确认"))
+    reopened = ProjectStore(store.path)
+    reopened.recover()
+    saved = reopened.get_run(project, "owner", run["run_id"])
+    assert saved["status"] == "succeeded"
+    assert saved["delivery_status"] == "failed"
+    assert "按需重发" in saved["delivery_error"]

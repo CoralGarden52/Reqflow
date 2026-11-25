@@ -1,0 +1,67 @@
+# -*- coding: utf-8 -*-
+"""
+@author:evelyn(2193436736@qq.com)
+@description: Advanced RAG demo with query rewriting, hybrid search and reranking
+
+This example shows advanced RAG features:
+1. PDF document parsing
+2. Query rewriting
+3. Hybrid search (vector + keyword)
+4. Reranking for better results
+
+pip install reqflow lancedb pyarrow
+"""
+import sys
+import os
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from reqflow import Agent, OpenAIChat
+from reqflow.agent.config import ToolConfig, PromptConfig
+from reqflow.embedding.openai import OpenAIEmbedding
+from reqflow.knowledge.base import Knowledge
+from reqflow.rerank.zhipuai import ZhipuAIRerank
+from reqflow.vectordb import SearchType
+from reqflow.vectordb.lancedb_vectordb import LanceDb
+
+# Get the correct path to data file
+data_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+pdf_path = os.path.join(data_dir, "data", "paper_sample.pdf")
+if os.path.exists(pdf_path):
+    print(f"Found PDF file: {pdf_path}")
+else:
+    print(f"PDF file not found: {pdf_path}")
+    sys.exit(1)
+
+# Create knowledge base with advanced features
+knowledge = Knowledge(
+    data_path=pdf_path,
+    vector_db=LanceDb(
+        table_name='paper_sample',
+        uri='tmp/paper_lancedb',
+        search_type=SearchType.vector,
+        embedding=OpenAIEmbedding(),
+        reranker=ZhipuAIRerank(),  # Add a reranker
+    )
+)
+
+# Load the knowledge base
+knowledge.load()
+
+# Create agent with knowledge base
+agent = Agent(
+    model=OpenAIChat(),
+    knowledge=knowledge,
+    tool_config=ToolConfig(search_knowledge=True),
+    add_history_to_context=True,
+    prompt_config=PromptConfig(markdown=True),
+)
+
+print("=" * 60)
+print("Advanced RAG Demo: Paper Q&A")
+print("=" * 60)
+
+agent.print_response_stream_sync("Finetune LLM有啥好处?")
+
+print("\n" + "=" * 60)
+agent.print_response_stream_sync("这篇论文的主要贡献是什么?")

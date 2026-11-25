@@ -1,0 +1,12 @@
+- generic [ref=f43e4]:
+  - heading "欢迎回到 Rivo" [level=2] [ref=f43e9]
+  - paragraph [ref=f43e10]: 连接你的本地服务，继续对话与任务。
+  - generic [ref=f43e11]:
+    - text: 本地访问令牌
+    - textbox "本地访问令牌" [ref=f43e12]:
+      - /placeholder: 粘贴访问令牌
+  - button "进入工作区" [ref=f43e13] [cursor=pointer]
+  - generic [ref=f43e17]:
+    - text: 首次启动后，访问令牌保存在
+    - code [ref=f43e18]: .rivo/access_token
+    - text: 。
