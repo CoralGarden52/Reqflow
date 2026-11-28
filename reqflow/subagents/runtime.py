@@ -466,6 +466,7 @@ class SubagentRegistry:
         output_sink: Optional[Dict[str, Any]] = None,
         max_turns: Optional[int] = None,
         tool_call_limit: Optional[int] = None,
+        recall_query: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Drive the subagent through ``run_stream`` and bubble events to parent CLI.
 
@@ -486,6 +487,9 @@ class SubagentRegistry:
         from reqflow.tools.builtin_task_tool import BuiltinTaskTool
 
         cb: Optional[Callable[[Dict[str, Any]], None]] = parent_agent._event_callback
+        if cb is not None:
+            cb({"type": "subagent.created", "run_id": run_id,
+                "agent_id": getattr(child, "agent_id", None), "agent_name": child.name})
         if cb is not None:
             child._event_callback = cb
             cb({
@@ -522,7 +526,8 @@ class SubagentRegistry:
 
         _mirror_to_sink()
 
-        async for chunk in child.run_stream(task, config=RunConfig(stream_intermediate_steps=True)):
+        recall_kwargs = {"recall_query": recall_query} if recall_query is not None else {}
+        async for chunk in child.run_stream(task, config=RunConfig(stream_intermediate_steps=True), **recall_kwargs):
             if chunk is None:
                 continue
             if chunk.event in ("ToolCallStarted", "ToolCallCompleted") and chunk.tools:
@@ -620,6 +625,9 @@ class SubagentRegistry:
         tool_call_limit_override: Optional[int] = None,
         system_prompt_override: Optional[str] = None,
         resume_from_run_id: Optional[str] = None,
+        config_override: Optional[SubagentConfig] = None,
+        child_factory: Optional[Callable[..., "Agent"]] = None,
+        recall_query: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Spawn an isolated subagent and run it to completion.
 
@@ -682,7 +690,9 @@ class SubagentRegistry:
                 "content": "",
             }
 
-        config = get_subagent_config(agent_type)
+        # Service-owned roles can supply an isolated definition without mutating
+        # the process-global user/file agent registry.
+        config = config_override if config_override is not None else get_subagent_config(agent_type)
         if config is None:
             return {
                 "status": "error",
@@ -824,8 +834,14 @@ class SubagentRegistry:
             model=self._clone_parent_model(source_model),
             instructions="\n".join(instructions_parts),
             tools=child_tools,
+            approve=getattr(parent_agent, "approve", None),
+            sandbox_config=getattr(parent_agent, "sandbox_config", None),
             prompt_config=PromptConfig(markdown=True),
-            tool_config=ToolConfig(tool_call_limit=config.tool_call_limit),
+            tool_config=ToolConfig(tool_call_limit=config.tool_call_limit,
+                include_session_search=(
+                    (config.allowed_tools is None or "search_session" in config.allowed_tools)
+                    and "search_session" not in (config.denied_tools or [])
+                )),
             # The child faces the same flaky gateway as the parent, so it gets
             # the parent's resolved per-run budget rather than ``Agent``'s bare
             # default of 1. That default disables the Runner's mid-stream
@@ -843,7 +859,7 @@ class SubagentRegistry:
         if config.inherit_knowledge and parent_agent.knowledge is not None:
             child_kwargs["knowledge"] = parent_agent.knowledge
 
-        child = Agent(**child_kwargs)
+        child = (child_factory or Agent)(**child_kwargs)
         child._max_turns = config.max_turns
 
         # Wire arch_v5.md Phase 0 lineage so the child's RunContext records
@@ -872,6 +888,7 @@ class SubagentRegistry:
                 output_sink=partial_sink,
                 max_turns=config.max_turns,
                 tool_call_limit=config.tool_call_limit,
+                recall_query=recall_query,
             )
             if config.timeout > 0:
                 stream_result = await asyncio.wait_for(run_coro, timeout=config.timeout)

@@ -118,9 +118,10 @@ class FeishuChannel(Channel):
                 lark.Client.builder()
                 .app_id(self.app_id)
                 .app_secret(self.app_secret)
+                .timeout(10)
                 .build()
             )
-            self.bot_open_id = await asyncio.to_thread(self._get_bot_open_id)
+            self.bot_open_id = await self._resolve_bot_identity()
             if not self.bot_open_id:
                 logger.error("Feishu: bot identity unavailable; refusing unsafe mention detection")
                 return False
@@ -175,6 +176,21 @@ class FeishuChannel(Channel):
             if not self._stopping:
                 logger.error(f"Feishu: WebSocket error: {e}")
             self._connected = False
+
+    async def _resolve_bot_identity(self):
+        from requests.exceptions import ConnectionError, Timeout
+
+        for attempt in range(3):
+            try:
+                return await asyncio.to_thread(self._get_bot_open_id)
+            except (ConnectionError, Timeout) as exc:
+                if attempt == 2:
+                    raise
+                logger.warning(
+                    "Feishu: bot identity lookup interrupted (%s); retrying (%s/3)",
+                    type(exc).__name__, attempt + 2,
+                )
+                await asyncio.sleep(2 ** attempt)
 
     def _get_bot_open_id(self):
         request = (lark.BaseRequest.builder().http_method(lark.HttpMethod.GET)

@@ -5,7 +5,7 @@ import { getStrings, useStrings, type Strings } from "../i18n";
 import { showToast } from "../store";
 
 type EnvVar = { name: string; example: string };
-type ChannelRow = {
+export interface ChannelRow {
   id: string;
   extra: string | null;
   env: EnvVar[];
@@ -13,13 +13,16 @@ type ChannelRow = {
   docs_anchor: string;
   configured: boolean;
   connected: boolean;
-};
-type ChannelsPayload = {
+  guide_url: string;
+  enabled: boolean;
+  enable_command: string | null;
+}
+export interface ChannelsPayload {
   web_url: string;
   listen: { host: string; port: number; loopback: boolean };
   guide_url: string;
   catalog: ChannelRow[];
-};
+}
 type QrState = { id: string; png: string; expiresAt: number };
 
 /** Web URL + IM how-to. Used by the settings tab and the `/assistant` page. */
@@ -57,7 +60,6 @@ export function AssistantPanel() {
         <WebCard
           url={data.web_url}
           listen={data.listen}
-          guideUrl={data.guide_url + web.docs_anchor}
         />
       )}
 
@@ -68,14 +70,13 @@ export function AssistantPanel() {
           <WeChatRow
             key={ch.id}
             ch={ch}
-            guideUrl={data.guide_url + ch.docs_anchor}
             onRefresh={() => void reload()}
+            onConfigure={() => setOpenId(ch.id)}
           />
         ) : (
           <ImRow
             key={ch.id}
             ch={ch}
-            guideUrl={data.guide_url + ch.docs_anchor}
             onConfigure={() => setOpenId(ch.id)}
           />
         ))}
@@ -83,7 +84,6 @@ export function AssistantPanel() {
       {how && (
         <HowToDialog
           ch={how}
-          guideUrl={data.guide_url + how.docs_anchor}
           onClose={() => setOpenId(null)}
         />
       )}
@@ -106,9 +106,9 @@ export function AssistantPage() {
 }
 
 function WebCard({
-  url, listen, guideUrl,
+  url, listen,
 }: {
-  url: string; listen: ChannelsPayload["listen"]; guideUrl: string;
+  url: string; listen: ChannelsPayload["listen"];
 }) {
   const S = useStrings();
   const copy = S.assistant.channels.web;
@@ -137,17 +137,14 @@ function WebCard({
           {listen.loopback ? S.assistant.loopbackHint : S.assistant.lanHint(listen.host, listen.port)}
         </div>
       </div>
-      <div className="asst-row-actions">
-        <a className="asst-guide" href={guideUrl} target="_blank" rel="noreferrer">{S.assistant.guide}</a>
-      </div>
     </div>
   );
 }
 
 function WeChatRow({
-  ch, guideUrl, onRefresh,
+  ch, onRefresh, onConfigure,
 }: {
-  ch: ChannelRow; guideUrl: string; onRefresh: () => void;
+  ch: ChannelRow; onRefresh: () => void; onConfigure: () => void;
 }) {
   const S = useStrings();
   const copy = channelCopy(S, ch.id);
@@ -223,9 +220,8 @@ function WeChatRow({
       </div>
       <div className="asst-desc">{copy.desc}</div>
       <div className="asst-row-actions">
-        <a className="asst-guide" href={guideUrl} target="_blank" rel="noreferrer">{S.assistant.guide}</a>
-        <button className="cron-act" onClick={() => void start()} disabled={busy}>
-          {busy ? S.assistant.qrBusy : S.assistant.configure}
+        <button className="cron-act" onClick={() => ch.enabled && ch.configured ? void start() : onConfigure()} disabled={busy}>
+          {busy ? S.assistant.qrBusy : ch.enabled && ch.configured ? S.assistant.scanConnect : S.assistant.viewConfiguration}
         </button>
       </div>
       {qr && (
@@ -240,9 +236,9 @@ function WeChatRow({
 }
 
 function ImRow({
-  ch, guideUrl, onConfigure,
+  ch, onConfigure,
 }: {
-  ch: ChannelRow; guideUrl: string; onConfigure: () => void;
+  ch: ChannelRow; onConfigure: () => void;
 }) {
   const S = useStrings();
   const copy = channelCopy(S, ch.id);
@@ -261,8 +257,7 @@ function ImRow({
       </div>
       <div className="asst-desc">{copy.desc}</div>
       <div className="asst-row-actions">
-        <a className="asst-guide" href={guideUrl} target="_blank" rel="noreferrer">{S.assistant.guide}</a>
-        <button className="cron-act" onClick={onConfigure}>{S.assistant.configure}</button>
+        <button className="cron-act" onClick={onConfigure}>{S.assistant.viewConfiguration}</button>
       </div>
     </div>
   );
@@ -273,25 +268,34 @@ function ChannelMark({ id, title }: { id: string; title: string }) {
 }
 
 function HowToDialog({
-  ch, guideUrl, onClose,
+  ch, onClose,
 }: {
-  ch: ChannelRow; guideUrl: string; onClose: () => void;
+  ch: ChannelRow; onClose: () => void;
 }) {
   const S = useStrings();
   const copy = channelCopy(S, ch.id);
-  const envBlock = ch.env.map((e) => `${e.name}=${e.example}`).join("\n");
   return (
     <Dialog
       title={copy.title}
       onClose={onClose}
-      footer={
-        <>
-          <a className="asst-guide" href={guideUrl} target="_blank" rel="noreferrer">{S.assistant.guide}</a>
-          <button className="dp-btn" onClick={onClose}>{S.common.close}</button>
-        </>
-      }
+      footer={<button className="dp-btn" onClick={onClose}>{S.common.close}</button>}
     >
+      <ChannelSetup ch={ch} />
+    </Dialog>
+  );
+}
+
+export function ChannelSetup({ ch }: { ch: ChannelRow }) {
+  const S = useStrings();
+  const copy = channelCopy(S, ch.id);
+  const steps = S.assistant.setupSteps[ch.id as keyof Strings["assistant"]["setupSteps"]];
+  const envBlock = ch.env.map(e => `${e.name}=${e.example}`).join("\n");
+  return <div className="channel-setup">
       <p className="asst-desc">{copy.desc}</p>
+      {!ch.enabled && ch.enable_command && <section className="channel-enable">
+        <h4>{S.assistant.notEnabled}</h4><p>{S.assistant.enableHint}</p><pre className="asst-env">{ch.enable_command}</pre>
+      </section>}
+      {steps && <ol className="channel-steps">{steps.map((step, i) => <li key={i}>{step}</li>)}</ol>}
       {ch.extra && <p className="asst-meta">{S.assistant.extra(ch.extra)}</p>}
       {ch.env.length > 0 && (
         <>
@@ -302,9 +306,8 @@ function HowToDialog({
           <pre className="asst-env">{envBlock}</pre>
         </>
       )}
-      <p className="asst-meta">{S.assistant.restart}</p>
-    </Dialog>
-  );
+      {ch.env.length > 0 && <p className="asst-meta">{S.assistant.restart}</p>}
+  </div>;
 }
 
 function channelCopy(S: Strings, id: string) {
@@ -314,6 +317,7 @@ function channelCopy(S: Strings, id: string) {
 
 function statusBadge(S: Strings, ch: ChannelRow): { kind: string; label: string } | null {
   if (ch.connected) return { kind: "on", label: S.assistant.connected };
+  if (ch.id === "wechat" && ch.configured) return { kind: "off", label: S.assistant.waitingForScan };
   if (ch.configured) return { kind: "fail", label: S.assistant.failed };
   return { kind: "off", label: S.assistant.off };
 }

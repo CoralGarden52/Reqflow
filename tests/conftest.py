@@ -6,6 +6,7 @@
 import asyncio
 import sys
 import os
+from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -66,6 +67,11 @@ def _isolate_default_project_dir(monkeypatch):
     with tempfile.TemporaryDirectory() as tmpdir:
         monkeypatch.setenv("REQFLOW_PROJECTS_DIR", tmpdir)
         yield
+        from reqflow.memory.session_index import SessionIndex
+
+        for index in list(SessionIndex._instances.values()):
+            if Path(index.db_path).is_relative_to(Path(tmpdir)):
+                index.close()
 
 
 @pytest.fixture(autouse=True)

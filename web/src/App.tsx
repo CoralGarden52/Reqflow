@@ -6,6 +6,7 @@ import { LoginPage } from "./pages/LoginPage";
 import { TracesPage } from "./pages/TracesPage";
 import { UsersPage } from "./pages/UsersPage";
 import { AssistantPage } from "./pages/AssistantPage";
+import { ChannelGuidePage } from "./pages/ChannelGuidePage";
 import { AppLayout } from "./components/AppShell";
 import { ConfirmDialog, Toast } from "./components/Feedback";
 import { applyLang } from "./i18n";
@@ -51,8 +52,9 @@ export function App() {
           <Route path="/traces" element={<TracesPage />} />
           <Route path="/users" element={<UsersPage />} />
           <Route path="/assistant" element={<AssistantPage />} />
-          <Route path="/projects" element={<Suspense fallback={<div className="main"><p>正在加载项目…</p></div>}><ProjectsPage /></Suspense>} />
-          <Route path="/projects/:projectId" element={<Suspense fallback={<div className="main"><p>正在加载项目…</p></div>}><ProjectsPage /></Suspense>} />
+          <Route path="/assistant/guide/:channelId" element={<ChannelGuidePage />} />
+          <Route path="/projects" element={<Suspense fallback={null}><ProjectsPage /></Suspense>} />
+          <Route path="/projects/:projectId" element={<Suspense fallback={null}><ProjectsPage /></Suspense>} />
         </Route>
         <Route path="/login" element={<LoginPage />} />
         <Route path="*" element={<Navigate to="/chat" replace />} />

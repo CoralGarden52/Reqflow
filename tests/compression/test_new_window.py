@@ -20,7 +20,7 @@ from reqflow.model.message import Message
 class TestNotesPath(unittest.TestCase):
     def test_sits_next_to_the_jsonl(self):
         slog = type("S", (), {"path": Path("/tmp/sess/abc.jsonl")})()
-        self.assertEqual(notes_path_for(slog), "/tmp/sess/abc.notes.md")
+        self.assertEqual(notes_path_for(slog), str(Path("/tmp/sess/abc.notes.md")))
 
     def test_missing_log_is_none(self):
         self.assertIsNone(notes_path_for(None))

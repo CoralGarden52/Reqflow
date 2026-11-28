@@ -37,6 +37,9 @@ class Settings:
     # passes its own so killing the shell cannot orphan the server.
     parent_pid: int = 0
 
+    # Optional process-local IM selection; None keeps the configured channels.
+    enabled_channels: Optional[List[str]] = None
+
     # Default user ID (single-user scenario)
     default_user_id: str = "default"
 

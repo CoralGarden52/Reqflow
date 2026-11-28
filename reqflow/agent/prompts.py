@@ -691,6 +691,7 @@ class PromptsMixin:
             timeout=cfg.recall_timeout,
             breaker=self._recall_breaker,
             session_id=self.session_id,
+            include_candidates=cfg.recall_memory_candidates,
         )
 
     def _get_git_snapshot_block(self) -> Optional[str]:

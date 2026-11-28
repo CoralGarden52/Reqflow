@@ -55,6 +55,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+documents = ["markitdown[pdf,docx,xlsx,pptx]>=0.1.9,<1"]
 
 # ═══════════════════════════════════════════════════════════
 # Model providers (OpenAI / Anthropic 默认装；其他按需)

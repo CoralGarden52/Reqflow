@@ -2,7 +2,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI, Request
@@ -13,6 +13,9 @@ from reqflow.gateway import auth, deps
 from reqflow.gateway.channels.base import ChannelType, Message
 from reqflow.gateway.channels.feishu import FeishuChannel
 from reqflow.gateway.routes.projects import router
+from reqflow.model.base import Model
+from reqflow.model.message import Message as ModelMessage
+from reqflow.model.response import ModelResponse
 from reqflow.projects.governance import GovernanceRunner
 from reqflow.projects.models import ProjectError, Proposal
 from reqflow.projects.service import ProjectService
@@ -26,13 +29,12 @@ def store(tmp_path):
 
 @pytest.fixture
 def project(store):
-    project = store.create_project("owner", "登录项目")
+    project = store.feishu_project("owner", "cli_test", "oc_group", "登录项目")
     pid = project["project_id"]
     for name, external in (("产品同学", "ou_product"), ("开发同学", "ou_dev"), ("测试同学", "ou_qa")):
         member = store.add_member(pid, "owner", {"display_name": name, "role": "member", "account_id": None})
         store.bind_identity(pid, "owner", member["member_id"], "cli_test", external)
     store.bind_identity(pid, "owner", project["members"][0]["member_id"], "cli_test", "ou_owner")
-    store.bind_channel(pid, "owner", "cli_test", "oc_group")
     return pid
 
 
@@ -41,20 +43,52 @@ def message(text, sender="ou_product", mid="om_1", chat="oc_group", mention=Fals
                    metadata={"tenant_key": "cli_test", "chat_type": "group", "bot_mentioned": mention})
 
 
-class FakeModel:
+class FakeModel(Model):
     """Implements the production model response contract, without external requests."""
     instances = []
 
+    @property
+    def request_kwargs(self):
+        return {}
+
     def __init__(self):
+        super().__init__(id="governance-test-model")
         self.tools = None
         self.functions = {}
         self.run_tools = False
         self.instances.append(self)
 
+    async def invoke(self, messages):
+        raise NotImplementedError
+
+    async def invoke_stream(self, messages):
+        raise NotImplementedError
+
+    async def response_stream(self, messages):
+        response = await self.response(messages)
+        messages.append(ModelMessage(role="assistant", content=response.content))
+        yield ModelResponse(content=response.content, finish_reason="stop")
+
     async def response(self, messages):
+        if "你是 ReqFlow 项目治理团队" not in messages[0].content:
+            return SimpleNamespace(content='{"new":[],"update":[]}')
+        if str(messages[-1].content).startswith("Write the session notes file"):
+            return SimpleNamespace(content="Continue analyzing the current snapshot; preserve source references.")
         assert not self.tools
+        assert not self.functions
         assert not self.run_tools
-        payload = json.loads(messages[1].content)
+        content = next(m.content for m in reversed(messages) if m.role == "user")
+        payload = None
+        for offset, character in enumerate(content):
+            if character != "{":
+                continue
+            try:
+                candidate, _ = json.JSONDecoder().raw_decode(content[offset:])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict) and "project_id" in candidate:
+                payload = candidate
+        assert payload is not None, content
         refs = [m["message_id"] for m in payload.get("messages", [])]
         if "discussion_summaries" in payload:
             grouped = {}
@@ -100,7 +134,7 @@ async def test_three_members_full_flow_and_restart(store, project):
     await drain(service)
     runs = store.collection(project, "owner", "runs")
     assert len(runs) == 1
-    assert runs[0]["status"] == "succeeded"
+    assert runs[0]["status"] == "succeeded", runs[0]["error"]
     detail = store.get_run(project, "owner", runs[0]["run_id"])
     assert {call["role"] for call in detail["calls"]} == {"requirement", "dependency", "risk", "main"}
     assert all(call["status"] == "succeeded" for call in detail["calls"])
@@ -124,7 +158,10 @@ async def test_three_members_full_flow_and_restart(store, project):
 
 
 @pytest.mark.asyncio
-async def test_unmapped_and_plain_at_text_cannot_start_agent(store, project):
+async def test_removed_feishu_member_and_plain_at_text_cannot_start_agent(store, project):
+    removed = store.add_member(project, "owner", {"display_name": "已停用", "role": "member", "account_id": None})
+    store.bind_identity(project, "owner", removed["member_id"], "cli_test", "ou_stranger")
+    store.remove_chat_member(project, "owner", removed["member_id"])
     service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)))
     await service.handle(message("@ReqFlow 整理一下"))
     await service.handle(message("/reqflow 整理", "ou_stranger", "om_2"))
@@ -137,7 +174,7 @@ async def test_unmapped_and_plain_at_text_cannot_start_agent(store, project):
 
 @pytest.mark.asyncio
 async def test_failed_model_keeps_inbox_and_cursor_retryable(store, project):
-    class FailingModel:
+    class FailingModel(FakeModel):
         async def response(self, messages):
             raise RuntimeError("provider unavailable")
 
@@ -153,6 +190,76 @@ async def test_failed_model_keeps_inbox_and_cursor_retryable(store, project):
     await drain(service)
     assert store.get_run(project, "owner", run["run_id"])["status"] == "succeeded"
     assert len(store.collection(project, "owner", "change_sets")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ['{"summary":"broken" "items":[]}', '{"summary":42}'])
+async def test_invalid_role_output_retries_only_failed_role(store, project, invalid):
+    attempts = []
+
+    class InvalidRiskModel(FakeModel):
+        async def response(self, messages):
+            if "只提出 risk" in messages[0].content:
+                attempts.append(messages)
+                if len(attempts) == 1:
+                    return SimpleNamespace(content=invalid)
+            return await super().response(messages)
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, InvalidRiskModel))
+    await service.handle(message("/reqflow 整理", "ou_owner"))
+    await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "succeeded", run["error"]
+    calls = store.get_run(project, "owner", run["run_id"])["calls"]
+    assert len([call for call in calls if call["role"] == "requirement"]) == 1
+    assert len([call for call in calls if call["role"] == "dependency"]) == 1
+    risk = [call for call in calls if call["role"] == "risk"]
+    assert sorted(call["status"] for call in risk) == ["failed", "succeeded"]
+    assert all(call["native_run_id"] for call in risk)
+    assert len(attempts) == 2
+    assert "output_correction" in next(m.content for m in reversed(attempts[1]) if m.role == "user")
+    assert len(store.collection(project, "owner", "change_sets")) == 1
+    assert store.state(project, "owner")["version"] == 0
+
+
+@pytest.mark.asyncio
+async def test_persistently_invalid_output_stops_after_one_retry(store, project):
+    class InvalidModel(FakeModel):
+        async def response(self, messages):
+            return SimpleNamespace(content='{"summary":"broken" "items":[]}')
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, InvalidModel))
+    await service.handle(message("/reqflow 整理", "ou_owner"))
+    await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "failed"
+    assert "自动重试" in run["error"]
+    calls = store.get_run(project, "owner", run["run_id"])["calls"]
+    assert len(calls) == 2
+    assert all(call["status"] == "failed" for call in calls)
+    assert store.detail(project, "owner")["memory"] is None
+    assert len(store.inbox(project, "owner")["messages"]) == 1
+    assert store.collection(project, "owner", "change_sets") == []
+    assert store.state(project, "owner")["version"] == 0
+
+
+@pytest.mark.asyncio
+async def test_governance_openai_model_uses_json_mode():
+    from reqflow.model.openai import OpenAIChat
+    from reqflow.projects.governance import GovernanceAgent
+    from reqflow.subagents.runtime import SubagentRegistry
+
+    model = OpenAIChat(id="deepseek-chat", api_key="test-key")
+
+    async def spawn(parent, **kwargs):
+        child_model = SubagentRegistry._clone_parent_model(kwargs["model_override"])
+        assert child_model.request_kwargs["response_format"] == {"type": "json_object"}
+        assert not child_model.use_structured_outputs
+        return {"status": "completed", "content": '{"summary":"valid","items":[]}'}
+
+    with patch.object(SubagentRegistry, "spawn", side_effect=spawn):
+        result = await GovernanceAgent("requirement", lambda: model).analyze({"project_id": "test", "request": "整理需求"})
+    assert result.summary == "valid"
 
 
 @pytest.mark.asyncio
@@ -177,14 +284,11 @@ async def test_messages_during_run_wait_for_next_cutoff(store, project):
     assert [m["content"] for m in store.begin_run(run["run_id"])["messages"]] == ["运行期间补充的新需求"]
 
 
-def test_group_and_project_binding_conflicts_are_atomic(store, project):
-    other = store.create_project("other", "其他项目")["project_id"]
-    store.bind_channel(other, "other", "cli_test", "oc_other")
-    with pytest.raises(ProjectError, match="绑定"):
-        store.bind_channel(project, "owner", "cli_test", "oc_other")
-    assert store.detail(project, "owner")["binding"]["channel_id"] == "oc_group"
-    with pytest.raises(ProjectError):
-        store.bind_channel(other, "other", "cli_test", "oc_group")
+def test_feishu_groups_route_to_independent_contexts(store, project):
+    other = store.feishu_project("other", "cli_test", "oc_other")["project_id"]
+    assert store.feishu_project("owner", "cli_test", "oc_group")["project_id"] == project
+    assert store.detail(project, "owner")["external_chat"]["channel_id"] == "oc_group"
+    assert other != project
     with pytest.raises(ProjectError):
         store.state(project, "other")
 
@@ -313,13 +417,43 @@ def test_api_project_membership_validation_and_csrf_gate(client, store, monkeypa
     assert client.get(f"/api/projects/{pid}/inbox").status_code == 401
 
 
-def test_failed_running_work_is_visible_after_restart(store, project):
+def test_communication_apis_enforce_membership_and_bilateral_management(client, store, monkeypatch):
+    import reqflow.gateway.routes.projects as routes
+
+    monkeypatch.setattr(routes, "account", lambda request: request.headers.get("x-test-account", "alice"))
+    a = store.create_project("alice", "接口项目")["project_id"]
+    b = store.create_project("bob", "客户端项目")["project_id"]
+    store.add_member(a, "alice", {"display_name": "普通成员", "role": "member", "account_id": "reader"})
+    paths = ["events", "outbox", "connections", "progress"]
+    for path in paths:
+        assert client.get(f"/api/projects/{b}/{path}").status_code == 403
+        assert client.get(f"/api/projects/{a}/{path}", headers={"x-test-account": "reader"}).status_code == 200
+    body = {"target_project_id": b}
+    assert client.post(f"/api/projects/{a}/connections", json=body, headers={"x-test-account": "reader"}).status_code == 403
+    response = client.post(f"/api/projects/{a}/connections", json=body)
+    assert response.status_code == 201
+    cid = response.json()["connection_id"]
+    review_path = f"/api/projects/{b}/connections/{cid}/review"
+    assert client.post(f"/api/projects/{a}/connections/{cid}/review", json={"decision": "accept"}).status_code == 403
+    assert client.post(review_path, json={"decision": "accept"}).status_code == 403
+    bob = {"x-test-account": "bob"}
+    assert client.post(review_path, json={"decision": "accept"}, headers=bob).json()["status"] == "active"
+    assert client.post(f"/api/projects/{a}/progress", json={"summary": "成员报告", "idempotency_key": "report"},
+                       headers={"x-test-account": "reader"}).status_code == 202
+    assert client.post(f"/api/projects/{a}/progress", json={"summary": " ", "idempotency_key": "bad"}).status_code == 422
+    assert client.get(f"/api/projects/{a}/events?limit=201").status_code == 422
+    assert client.post(f"/api/projects/{a}/outbox/unknown/retry", headers={"x-test-account": "reader"}).status_code == 403
+    assert client.delete(f"/api/projects/{a}/connections/{cid}", headers={"x-test-account": "reader"}).status_code == 403
+    assert client.delete(f"/api/projects/{b}/connections/{cid}", headers=bob).json()["status"] == "revoked"
+
+
+def test_running_read_only_work_is_requeued_after_restart(store, project):
     store.ingest(message("/reqflow 整理", "ou_owner"), "command")
     run = store.collection(project, "owner", "runs")[0]
     store.begin_run(run["run_id"])
     reopened = ProjectStore(store.path)
-    assert reopened.recover() == []
-    assert reopened.get_run(project, "owner", run["run_id"])["status"] == "failed"
+    assert reopened.recover()[0]["run_id"] == run["run_id"]
+    assert reopened.get_run(project, "owner", run["run_id"])["status"] == "queued"
     assert reopened.retry(project, "owner", run["run_id"])["status"] == "queued"
 
 
@@ -370,15 +504,20 @@ def test_inbox_source_lookup_and_identity_mapping_are_idempotent(store, project)
 
 
 @pytest.mark.asyncio
-async def test_unbound_group_hint_only_on_explicit_call_and_no_agent(store):
+async def test_new_feishu_group_automatically_provisions_its_own_context(store):
     manager = MagicMock(send=AsyncMock(return_value=True))
-    service = ProjectService(store, manager)
+    service = ProjectService(store, manager, GovernanceRunner(store, FakeModel))
     await service.handle(message("普通讨论", chat="oc_new"))
-    await service.handle(message("@_user_1 如何绑定", chat="oc_new", mid="om_at", mention=True))
+    pid = store.find_feishu_project("cli_test", "oc_new")["project_id"]
+    assert store.collection(pid, "default", "runs") == []
+    manager.send.assert_not_awaited()
+    await service.handle(message("@_user_1 整理", chat="oc_new", mid="om_at", mention=True))
     await drain(service)
     manager.send.assert_awaited_once()
-    assert "oc_new" in manager.send.call_args.args[2]
-    assert "cli_test" in manager.send.call_args.args[2]
+    assert manager.send.call_args.args[1] == "oc_new"
+    assert store.collection(pid, "default", "runs")[0]["status"] == "succeeded"
+    assert store.list_projects("default", "reqflow") == []
+    assert len(store.inbox(pid, "default")["messages"]) == 2
     assert not service._tasks
 
 
@@ -436,5 +575,5 @@ def test_unconfirmed_group_reply_is_visible_after_restart(store, project):
     reopened.recover()
     saved = reopened.get_run(project, "owner", run["run_id"])
     assert saved["status"] == "succeeded"
-    assert saved["delivery_status"] == "failed"
-    assert "按需重发" in saved["delivery_error"]
+    assert saved["delivery_status"] == "pending"
+    assert reopened.outbox(project, "owner")[0]["status"] == "pending"

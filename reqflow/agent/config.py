@@ -110,6 +110,10 @@ class ToolConfig:
     # "ask" | "auto" | "allow-all". Defaults to "allow-all" (today's SDK
     # behavior: no restriction) so existing Agent() callers see no change.
     permission_mode: str = "allow-all"
+    # Services with their own evidence store can disable automatic transcript access.
+    include_session_search: bool = True
+    # Services can use extraction/recall hooks without exposing memory writes to the model.
+    include_memory_tools: bool = True
 
     def __post_init__(self) -> None:
         from reqflow.agent.permissions import validate_permission_mode
@@ -129,6 +133,8 @@ class WorkspaceMemoryConfig:
     # reach this one. An entry already recalled in the current window is not
     # recalled again. Off by default: it adds one side call per turn.
     recall_memories: bool = False
+    # Project workflows may recall extracted candidates as explicitly unverified context.
+    recall_memory_candidates: bool = False
     # Upper bound on entries one turn's recall may inject.
     max_memory_entries: int = 5
     # Wall-clock cap on the selection call; on expiry the turn proceeds

@@ -273,7 +273,7 @@ const state: AppState = {
   selectedApprovalMode: localStorage.getItem("ag_approval") || "auto",
   sidebarCollapsed: false,
   theme: localStorage.getItem("ag_theme") || "auto",
-  lang: localStorage.getItem("ag_lang") === "zh" ? "zh" : "en",
+  lang: localStorage.getItem("ag_lang") === "en" ? "en" : "zh",
   toast: { show: false, msg: "" },
   confirm: { open: false, title: "", msg: "", okLabel: "", onOk: null },
   dirModal: { open: false, forNewSession: false, value: "" },

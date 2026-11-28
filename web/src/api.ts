@@ -32,10 +32,17 @@ function putJson<T = any>(url: string, body: unknown) {
   return request<T>(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 }
 
-export function projectRequest<T>(url: string, method = "GET", body?: unknown) {
-  return request<T>(url, { method, ...(body === undefined ? {} : {
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  }) });
+export async function projectRequest<T>(url: string, method = "GET", body?: unknown) {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 15000);
+  try {
+    return await request<T>(url, { method, signal: controller.signal,
+      ...(method === "GET" ? { cache: "no-store" as const } : {}),
+      ...(body === undefined ? {} : {
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      }),
+    });
+  } finally { window.clearTimeout(timeout); }
 }
 
 export const fetchStatus = () => request("/api/status");

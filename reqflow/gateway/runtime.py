@@ -27,6 +27,7 @@ from typing import Optional
 
 from reqflow.config import REQFLOW_CACHE_DIR
 from reqflow.utils.log import logger
+from reqflow.utils.process import is_process_alive
 
 RUNTIME_FILE = Path(REQFLOW_CACHE_DIR) / "gateway" / "runtime.json"
 
@@ -66,18 +67,8 @@ class GatewayRuntime:
 
 
 def is_pid_alive(pid: int) -> bool:
-    """Whether ``pid`` still exists. Signal 0 checks without delivering."""
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        # Alive, owned by somebody else — which for this file means the record
-        # is stale in a way we must not act on either.
-        return True
-    return True
+    """Query native process state; never send a Windows console event."""
+    return is_process_alive(pid)
 
 
 def publish(runtime: GatewayRuntime) -> Path:

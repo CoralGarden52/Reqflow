@@ -31,13 +31,17 @@ async def list_channels(
         host=settings.host,
         port=port,
         web_url=f"{str(request.base_url).rstrip('/')}/chat",
+        enabled_channels=settings.enabled_channels,
     )
 
 
 def _wechat_channel(cm: ChannelManager) -> WeChatChannel:
     ch = cm.get_channel(ChannelType.WECHAT)
     if not isinstance(ch, WeChatChannel):
-        raise HTTPException(status_code=503, detail="WeChat channel is not registered")
+        raise HTTPException(
+            status_code=503,
+            detail="微信渠道未启用。请在启动命令的 --channels 列表中加入 wechat 后重启服务；这不会自动启用其他渠道。",
+        )
     return ch
 
 

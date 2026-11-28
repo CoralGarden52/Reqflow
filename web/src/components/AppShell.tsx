@@ -86,7 +86,7 @@ export function AppShell({
           <button className="ib" onClick={() => setState({ sidebarCollapsed: !s.sidebarCollapsed })}
                   title={S.nav.collapse}><IconSidebar /></button>
         </div>
-        <nav className="side-nav" aria-label="Primary">
+        <nav className="side-nav" aria-label={s.lang === "zh" ? "主导航" : "Primary"}>
           <button className={"side-nav-item" + (active === "projects" ? " active" : "")} onClick={() => nav("/projects")} title="项目协作">
             <span className="nav-icon"><IconDatabase /></span><span className="nav-label">项目协作</span>
           </button>

@@ -50,7 +50,7 @@ RECALL_MAX_CONSECUTIVE_FAILURES = 3
 # Heading ends in the entry's path; the file name is its last segment. Matches
 # both the full path written now and the bare ``memory/<file>`` of older
 # blocks still in resumed history.
-_RECALLED_FILE_RE = re.compile(r"^### .*\((?:[^()\n]*/)?([^/()\n]+)\)$", re.MULTILINE)
+_RECALLED_FILE_RE = re.compile(r"^### .*\((?:[^()\n]*[/\\])?([^/\\()\n]+)\)$", re.MULTILINE)
 _JSON_OBJECT_RE = re.compile(r"\{[\s\S]*\}")
 
 
@@ -123,10 +123,11 @@ def display_path(origin_work_dir: str) -> str:
     take ``~``); the system prompt already carries the current work_dir in
     full, so this exposes nothing new to the provider.
     """
-    home = os.path.expanduser("~")
-    if origin_work_dir == home or origin_work_dir.startswith(home + os.sep):
-        return "~" + origin_work_dir[len(home):]
-    return origin_work_dir
+    path = origin_work_dir.replace("\\", "/")
+    home = os.path.expanduser("~").replace("\\", "/")
+    if path == home or path.startswith(home + "/"):
+        return "~" + path[len(home):]
+    return path
 
 
 def render_recall_block(items: Sequence[Tuple[str, ...]], memory_dir: str) -> str:
@@ -233,12 +234,24 @@ async def build_memory_recall(
     timeout: float,
     breaker: RecallBreaker,
     session_id: Optional[str],
+    include_candidates: bool = False,
 ) -> Optional[str]:
     """Recall block for this turn, or None when nothing is selected."""
     if limit <= 0 or not query.strip() or breaker.is_open(session_id):
         return None
     surfaced = surfaced_memory_files(context)
-    entries = [e for e in await workspace.list_memory_index_entries() if e["filename"] not in surfaced]
+    entries = await workspace.list_memory_index_entries()
+    candidates = {}
+    if include_candidates:
+        canonical = {entry["filename"] for entry in entries}
+        for entry in sorted(workspace.list_memory_candidates(), key=lambda item: item["mtime"]):
+            if not entry["evidence_refs"] or entry["filename"] in canonical:
+                continue
+            key = "../memory_candidates/" + entry["filename"]
+            candidates[key] = entry["filename"]
+            entries.append({"filename": key, "title": "未确认的项目记忆：" + entry["name"],
+                            "hook": entry["name"]})
+    entries = [entry for entry in entries if entry["filename"].rsplit("/", 1)[-1] not in surfaced]
     if not entries:
         return None
     picked = await select_memories(model, query, entries, limit, timeout)
@@ -248,7 +261,10 @@ async def build_memory_recall(
     titles = {e["filename"]: e["title"] for e in entries}
     items: List[Tuple[str, str, str, str]] = []
     for filename in picked:
-        body, origin = await workspace.read_memory_entry(filename)
+        if filename in candidates:
+            body, origin = await workspace.read_memory_candidate(candidates[filename])
+        else:
+            body, origin = await workspace.read_memory_entry(filename)
         if body:
             items.append((titles[filename], filename, body, origin))
     block = render_recall_block(items, str(workspace.get_user_memory_dir()))

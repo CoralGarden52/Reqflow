@@ -716,7 +716,7 @@ class Agent(PromptsMixin, AsToolMixin, ToolsMixin, PrinterMixin, GoalMixin):
             self.tools = [t.clone() if isinstance(t, Tool) else t for t in self.tools]
 
         # Register BuiltinMemoryTool when long-term memory is enabled and workspace exists
-        if self.enable_long_term_memory and self.workspace is not None:
+        if self.enable_long_term_memory and self.workspace is not None and self.tool_config.include_memory_tools:
             from reqflow.tools.builtin import BuiltinMemoryTool
 
             has_memory_tool = any(isinstance(t, BuiltinMemoryTool) for t in (self.tools or []))
@@ -729,7 +729,7 @@ class Agent(PromptsMixin, AsToolMixin, ToolsMixin, PrinterMixin, GoalMixin):
 
         from reqflow.tools.builtin.context_tool import BuiltinContextTool
         has_context_tool = any(isinstance(t, BuiltinContextTool) for t in (self.tools or []))
-        if not has_context_tool:
+        if self.tool_config.include_session_search and not has_context_tool:
             context_tool = BuiltinContextTool()
             if self.tools is None:
                 self.tools = [context_tool]

@@ -36,11 +36,13 @@ from . import accounts, auth, deps, runtime
 from reqflow.version import __version__
 from .config import settings
 from .services.agent_service import AgentService
+from .channels.base import ChannelType
 from .services.channel_manager import ChannelManager
 from .services.agent_peers import GatewayAgentPeers
 from .services.peer_bridge import PeerBridge
 from .services.router import MessageRouter
 from .routes import auth as auth_routes, chat, settings as settings_routes, scheduler as scheduler_routes, channels, ws, plugins as plugins_routes, traces as traces_routes, workspace as workspace_routes
+from .routes import project_collaboration
 from .routes import projects as project_routes
 from reqflow.projects.models import ProjectError
 
@@ -458,6 +460,7 @@ app.include_router(auth_routes.router)
 app.include_router(settings_routes.router)
 app.include_router(chat.router)
 app.include_router(workspace_routes.router)
+app.include_router(project_collaboration.router)
 app.include_router(traces_routes.router)
 app.include_router(scheduler_routes.router)
 app.include_router(plugins_routes.router)
@@ -482,7 +485,11 @@ async def _setup_channels() -> None:
     from .channels.wechat import WeChatChannel
     from .channels.slack import SlackChannel
 
-    if settings.feishu_app_id and settings.feishu_app_secret:
+    selected = set(settings.enabled_channels) if settings.enabled_channels is not None else {
+        channel.value for channel in ChannelType
+    }
+
+    if "feishu" in selected and settings.feishu_app_id and settings.feishu_app_secret:
         try:
             feishu = FeishuChannel(
                 app_id=settings.feishu_app_id,
@@ -494,7 +501,7 @@ async def _setup_channels() -> None:
         except Exception as e:
             logger.error(f"Failed to create Feishu channel: {e}")
 
-    if settings.telegram_bot_token:
+    if "telegram" in selected and settings.telegram_bot_token:
         try:
             telegram = TelegramChannel(
                 bot_token=settings.telegram_bot_token,
@@ -504,7 +511,7 @@ async def _setup_channels() -> None:
         except Exception as e:
             logger.error(f"Failed to create Telegram channel: {e}")
 
-    if settings.discord_bot_token:
+    if "discord" in selected and settings.discord_bot_token:
         try:
             discord = DiscordChannel(
                 bot_token=settings.discord_bot_token,
@@ -515,7 +522,7 @@ async def _setup_channels() -> None:
         except Exception as e:
             logger.error(f"Failed to create Discord channel: {e}")
 
-    if settings.qq_app_id and settings.qq_app_secret:
+    if "qq" in selected and settings.qq_app_id and settings.qq_app_secret:
         try:
             qq = QQChannel(
                 app_id=settings.qq_app_id,
@@ -526,7 +533,7 @@ async def _setup_channels() -> None:
         except Exception as e:
             logger.error(f"Failed to create QQ channel: {e}")
 
-    if settings.wecom_bot_id and settings.wecom_secret:
+    if "wecom" in selected and settings.wecom_bot_id and settings.wecom_secret:
         try:
             wecom = WeComChannel(
                 bot_id=settings.wecom_bot_id,
@@ -537,7 +544,7 @@ async def _setup_channels() -> None:
         except Exception as e:
             logger.error(f"Failed to create WeCom channel: {e}")
 
-    if settings.dingtalk_client_id and settings.dingtalk_client_secret:
+    if "dingtalk" in selected and settings.dingtalk_client_id and settings.dingtalk_client_secret:
         try:
             dingtalk = DingTalkChannel(
                 client_id=settings.dingtalk_client_id,
@@ -548,21 +555,22 @@ async def _setup_channels() -> None:
         except Exception as e:
             logger.error(f"Failed to create DingTalk channel: {e}")
 
-    # Personal WeChat: always registered. A cached token reconnects
+    # Personal WeChat: registered by default. A cached token reconnects
     # silently; QR login is started from the Personal Assistant page, not
     # at process start (that used to pop a scan window on every boot).
-    try:
-        wechat = WeChatChannel(
-            token_file=settings.wechat_token_file,
-            allowed_users=settings.wechat_allowed_users,
-        )
-        deps.channel_manager.register(wechat)
-    except Exception as e:
-        logger.error(f"Failed to create WeChat channel: {e}")
+    if "wechat" in selected:
+        try:
+            wechat = WeChatChannel(
+                token_file=settings.wechat_token_file,
+                allowed_users=settings.wechat_allowed_users,
+            )
+            deps.channel_manager.register(wechat)
+        except Exception as e:
+            logger.error(f"Failed to create WeChat channel: {e}")
 
     # Slack: enabled when both bot token and app-level (Socket Mode) token
     # are provided.
-    if settings.slack_bot_token and settings.slack_app_token:
+    if "slack" in selected and settings.slack_bot_token and settings.slack_app_token:
         try:
             slack = SlackChannel(
                 bot_token=settings.slack_bot_token,
@@ -823,6 +831,11 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
              "killing the shell cannot leave the gateway running.",
     )
     parser.add_argument(
+        "--channels", nargs="+", default=None,
+        choices=[channel.value for channel in ChannelType if channel is not ChannelType.WEB],
+        help="Only start these IM channels, e.g. --channels feishu (default: all configured channels)",
+    )
+    parser.add_argument(
         "--set-password", action="store_true",
         help="Prompt for a web password and exit. Required before binding "
              "anything other than loopback.",
@@ -886,6 +899,7 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     settings.host = args.host
     settings.parent_pid = args.parent_pid
+    settings.enabled_channels = args.channels
 
     refusal = _refuse_open_bind(args.host)
     if refusal:
@@ -914,7 +928,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     # shutdown route ran in the other one and answered "not under uvicorn".
     # Passing the object also means the module is only executed once.
     global _server
-    config = uvicorn.Config(app, reload=False)
+    # Persistent SSE connections must not keep old background workers alive during an upgrade.
+    config = uvicorn.Config(app, reload=False, timeout_graceful_shutdown=5)
     _server = uvicorn.Server(config)
     _server.run(sockets=[sock])
 

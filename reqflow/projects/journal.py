@@ -7,6 +7,9 @@ import json
 import time
 from uuid import uuid4
 
+from .models import ProjectError
+from .presentation import public_text
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS project_events (
  seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
@@ -35,6 +38,60 @@ def encode(value):
 
 
 class JournalStore:
+    def retry_delivery(self, project_id, account_id, outbox_id):
+        with self.connection() as db:
+            self.require_member(db, project_id, account_id, manage=True)
+            row = db.execute("SELECT * FROM project_outbox WHERE project_id=? AND outbox_id=?", (project_id, outbox_id)).fetchone()
+            if row is None:
+                raise ProjectError("投递记录不存在。", 404)
+            if row["channel"] in ("feishu", "reqflow"):
+                self.require_channel(db, project_id, row["channel"])
+            if row["status"] != "dead":
+                raise ProjectError("只有重试耗尽的投递支持手动重试。", 409)
+            if row["run_id"] and row["idempotency_key"].startswith(f"run:{row['run_id']}:failed:"):
+                run = db.execute("SELECT status,attempt FROM runs WHERE run_id=?", (row["run_id"],)).fetchone()
+                if run["status"] != "failed" or row["idempotency_key"] != f"run:{row['run_id']}:failed:{run['attempt']}":
+                    raise ProjectError("此失败通知对应的分析已经重试，请查看最新运行结果。", 409)
+            if row["connection_id"] and not db.execute("SELECT 1 FROM project_connections WHERE connection_id=? AND status='active'", (row["connection_id"],)).fetchone():
+                raise ProjectError("连接已撤销，不能继续共享。", 409)
+            db.execute("""UPDATE project_outbox SET status='pending',attempts=0,next_attempt_at=?,
+                lease_token=NULL,lease_until=NULL,last_error=NULL WHERE outbox_id=?""", (time.time(), outbox_id))
+            if row["run_id"] and row["channel"] in ("feishu", "reqflow"):
+                db.execute("UPDATE runs SET delivery_status='pending',delivery_error=NULL WHERE run_id=?", (row["run_id"],))
+            self._event(db, project_id, "delivery_retry_requested", "retry:" + uuid4().hex, {"outbox_id": outbox_id}, row["run_id"])
+            return {"outbox_id": outbox_id, "status": "pending"}
+
+    def requeue_run_reply(self, project_id, account_id, run_id):
+        with self.connection() as db:
+            self.require_member(db, project_id, account_id)
+            self.require_open(db, project_id)
+            run = db.execute("SELECT * FROM runs WHERE project_id=? AND run_id=? AND status='succeeded'",
+                             (project_id, run_id)).fetchone()
+            if not run:
+                raise ProjectError("仅成功运行支持重发。", 409)
+            row = db.execute("SELECT * FROM project_outbox WHERE idempotency_key=?", (f"run:{run_id}:result",)).fetchone()
+            if row is not None and row["channel"] in ("feishu", "reqflow"):
+                self.require_channel(db, project_id, row["channel"])
+            if row is None:
+                result = json.loads(run["result"])
+                self._queue_run_reply(db, run, "ReqFlow 讨论整理\n\n" + result["summary"] +
+                    ("\n请在「待审批」中查看并审核提案。" if result.get("change_set_id") else ""))
+            elif row["status"] == "sending" and row["lease_until"] > time.time():
+                raise ProjectError("回复正在发送，请稍后重试。", 409)
+            else:
+                db.execute("""UPDATE project_outbox SET status='pending',attempts=0,next_attempt_at=?,
+                    last_error=NULL,sent_at=NULL,lease_token=NULL,lease_until=NULL WHERE outbox_id=?""",
+                           (time.time(), row["outbox_id"]))
+            db.execute("UPDATE runs SET delivery_status='pending',delivery_error=NULL WHERE run_id=?", (run_id,))
+            self._event(db, project_id, "delivery_retry_requested", "resend:" + uuid4().hex, {"run_id": run_id}, run_id)
+
+    def queue_notice(self, project_id, message, text):
+        with self.connection() as db:
+            self.require_channel(db, project_id, "feishu")
+            return self._queue_delivery(db, project_id, f"notice:{message.message_id}:{project_id}", "feishu",
+                {"channel_id": message.channel_id, "tenant_key": message.metadata["tenant_key"],
+                 "reply_to": message.message_id}, text)
+
     @staticmethod
     def _event(db, project_id, kind, key, payload, run_id=None, status="processed"):
         event_id = "evt_" + uuid4().hex
@@ -46,6 +103,11 @@ class JournalStore:
 
     @staticmethod
     def _queue_delivery(db, project_id, key, channel, target, body, run_id=None, connection_id=None):
+        if channel in ("reqflow", "feishu"):
+            actual = db.execute("SELECT channel FROM projects WHERE project_id=?", (project_id,)).fetchone()
+            if actual is None or actual[0] != channel:
+                raise ProjectError("通知只能投递到当前会话所属渠道。", 409)
+            body = public_text(body)
         outbox_id, now = "out_" + uuid4().hex, time.time()
         db.execute("""INSERT OR IGNORE INTO project_outbox
             (outbox_id,project_id,run_id,connection_id,idempotency_key,channel,target,body,next_attempt_at,created_at)
@@ -53,12 +115,14 @@ class JournalStore:
                    (outbox_id, project_id, run_id, connection_id, key, channel, encode(target), body, now, now))
         return db.execute("SELECT outbox_id FROM project_outbox WHERE idempotency_key=?", (key,)).fetchone()[0]
 
-    def events(self, project_id, account_id, after=0, limit=100):
+    def events(self, project_id, account_id, after=0, limit=100, latest=False):
         with self.connection() as db:
             self.require_member(db, project_id, account_id)
-            rows = [dict(r) for r in db.execute("""SELECT * FROM project_events WHERE project_id=? AND seq>?
-                ORDER BY seq LIMIT ?""", (project_id, after, limit + 1))]
+            order = "DESC" if latest else "ASC"
+            rows = [dict(r) for r in db.execute(f"""SELECT * FROM project_events WHERE project_id=? AND seq>?
+                ORDER BY seq {order} LIMIT ?""", (project_id, after, limit + 1))]
             more, rows = len(rows) > limit, rows[:limit]
+            rows.sort(key=lambda row: row["seq"])
             for row in rows:
                 row["payload"] = json.loads(row["payload"])
             return {"events": rows, "has_more": more, "next_cursor": rows[-1]["seq"] if rows else after}
@@ -74,10 +138,16 @@ class JournalStore:
         now = time.time() if now is None else now
         with self.connection() as db:
             # A process may die on its final attempt. Expired leases cannot stay stuck forever.
-            db.execute("""UPDATE project_outbox SET status='dead',lease_token=NULL,lease_until=NULL,
+            expired = db.execute("""UPDATE project_outbox SET status='dead',lease_token=NULL,lease_until=NULL,
                 last_error=coalesce(last_error,'Delivery acknowledgement was not received')
                 WHERE attempts>=? AND ((status='sending' AND lease_until<=?)
-                OR (status='queued' AND next_attempt_at<=?))""", (MAX_ATTEMPTS, now, now))
+                OR (status='queued' AND next_attempt_at<=?)) RETURNING *""", (MAX_ATTEMPTS, now, now)).fetchall()
+            for row in expired:
+                if row["run_id"] and row["channel"] in ("feishu", "reqflow"):
+                    db.execute("UPDATE runs SET delivery_status='failed',delivery_error=? WHERE run_id=?",
+                               (row["last_error"], row["run_id"]))
+                self._event(db, row["project_id"], "delivery_dead", f"delivery:{row['outbox_id']}:{row['attempts']}:dead",
+                            {"outbox_id": row["outbox_id"], "error": row["last_error"]}, row["run_id"])
             row = db.execute("""SELECT * FROM project_outbox WHERE attempts<? AND
                 ((status IN ('pending','queued') AND next_attempt_at<=?)
                  OR (status='sending' AND lease_until<=?)) ORDER BY created_at LIMIT 1""",
@@ -107,7 +177,7 @@ class JournalStore:
                 lease_token=NULL,lease_until=NULL WHERE outbox_id=?""",
                        (status, next_at, str(error)[:2000] if error else None,
                         now if status == "sent" else None, row["outbox_id"]))
-            if row["run_id"] and row["channel"] == "feishu":
+            if row["run_id"] and row["channel"] in ("feishu", "reqflow"):
                 db.execute("UPDATE runs SET delivery_status=?,delivery_error=? WHERE run_id=?",
                            ("sent" if status == "sent" else "failed" if status == "dead" else "pending",
                             str(error)[:2000] if error else None, row["run_id"]))
@@ -117,17 +187,32 @@ class JournalStore:
                         row["run_id"])
 
     def _queue_group_notice(self, db, project_id, key, body, run_id=None, reply_to=None):
-        binding = db.execute("SELECT * FROM bindings WHERE project_id=? AND active=1", (project_id,)).fetchone()
+        channel = db.execute("SELECT channel FROM projects WHERE project_id=?", (project_id,)).fetchone()[0]
+        if channel == "reqflow":
+            self._append_chat(db, project_id, "notice:" + key, body, kind="system", run_id=run_id)
+            return
+        if channel != "feishu":
+            return
+        binding = db.execute("SELECT * FROM bindings WHERE project_id=? AND active=1 AND channel='feishu'", (project_id,)).fetchone()
         if binding:
             return self._queue_delivery(db, project_id, key, "feishu",
                 {"channel_id": binding["channel_id"], "tenant_key": binding["tenant_key"], "reply_to": reply_to}, body, run_id)
 
     def _queue_run_reply(self, db, run, body, suffix="result"):
-        if not run["trigger_key"].startswith("im:"):
+        channel = db.execute("SELECT channel FROM projects WHERE project_id=?", (run["project_id"],)).fetchone()[0]
+        if channel == "archived":
             return
-        original = db.execute("SELECT * FROM inbox WHERE message_id=?", (run["trigger_key"][3:],)).fetchone()
-        if original:
+        original = (db.execute("SELECT * FROM inbox WHERE message_id=?", (run["trigger_key"][3:],)).fetchone()
+                    if run["trigger_key"].startswith("im:") else None)
+        if channel == "feishu":
+            route = db.execute("SELECT * FROM bindings WHERE project_id=? AND channel='feishu' AND active=1",
+                               (run["project_id"],)).fetchone()
+            if route is None:
+                raise ProjectError("飞书会话路由不存在。", 409)
             self._queue_delivery(db, run["project_id"], f"run:{run['run_id']}:{suffix}", "feishu",
-                {"channel_id": original["channel_id"], "tenant_key": original["tenant_key"],
-                 "reply_to": original["external_message_id"]}, body, run["run_id"])
+                {"channel_id": route["channel_id"], "tenant_key": route["tenant_key"],
+                 "reply_to": original["external_message_id"] if original else None}, body, run["run_id"])
+        else:
+            self._queue_delivery(db, run["project_id"], f"run:{run['run_id']}:{suffix}", "reqflow",
+                                 {"project_id": run["project_id"]}, body, run["run_id"])
 

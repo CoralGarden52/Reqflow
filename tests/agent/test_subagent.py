@@ -22,8 +22,9 @@ from reqflow.tools.builtin import BuiltinFileTool
 
 
 class FakeToolConfig:
-    def __init__(self, tool_call_limit=None):
+    def __init__(self, tool_call_limit=None, include_session_search=True):
         self.tool_call_limit = tool_call_limit
+        self.include_session_search = include_session_search
 
 
 class RecordingAgent:
@@ -161,6 +162,27 @@ def test_spawn_applies_config_to_child_agent():
     assert init_kwargs["tool_config"].tool_call_limit == 7
     assert init_kwargs["context"]["_subagent_depth"] == 1
     assert init_kwargs["context"]["_can_spawn_subagents"] is False
+
+
+def test_per_spawn_governance_config_is_isolated_and_inherits_execution_policy():
+    registry = SubagentRegistry()
+    parent = _make_parent_agent()
+    parent.approve = object()
+    parent.sandbox_config = object()
+    config = SubagentConfig(type="project_review", name="review", description="read only",
+        system_prompt="structured analysis", allowed_tools=[], inherit_context=False,
+        inherit_workspace=False, inherit_knowledge=False, can_spawn_subagents=False)
+    with patch("reqflow.agent.Agent", RecordingAgent), patch("reqflow.agent.config.ToolConfig", FakeToolConfig):
+        result = asyncio.run(registry.spawn(parent, task="review", agent_type="project_review", config_override=config))
+    assert result["status"] == "completed"
+    child = RecordingAgent.last_init_kwargs
+    assert child["tools"] == []
+    assert child["tool_config"].include_session_search is False
+    assert child["approve"] is parent.approve
+    assert child["sandbox_config"] is parent.sandbox_config
+    assert "workspace" not in child and "knowledge" not in child
+    assert "parent summary" not in child["instructions"]
+    assert "project_review" not in _RUNTIME_SUBAGENT_CONFIGS
 
 
 def test_spawn_filters_toolkit_functions_by_allowed_and_denied_lists():

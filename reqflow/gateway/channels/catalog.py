@@ -9,7 +9,7 @@ from typing import Optional, Sequence
 
 from ..services.channel_manager import ChannelManager
 
-GUIDE_URL = "https://shibing624.github.io/reqflow/advanced/gateway/"
+GUIDE_URL = "/assistant/guide"
 
 _LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -120,6 +120,7 @@ def channel_overview(
     host: str,
     port: int,
     web_url: str,
+    enabled_channels: Sequence[str] | None = None,
 ) -> dict:
     """Payload for ``GET /api/channels``.
 
@@ -129,8 +130,16 @@ def channel_overview(
     status = cm.get_status() if cm else {}
     registered: Sequence[str] = cm.list_channels() if cm else []
     registered_set = set(registered)
+    selected = set(enabled_channels) if enabled_channels is not None else {spec.id for spec in CATALOG}
     catalog = []
     for spec in CATALOG:
+        enabled = spec.builtin or spec.id in selected
+        enable_command = None
+        if not enabled:
+            channels = " ".join(dict.fromkeys([*enabled_channels, spec.id]))
+            enable_command = (
+                f"python -m reqflow.gateway.main --host {host} --port {port} --channels {channels}"
+            )
         if spec.builtin:
             configured, connected = True, True
         else:
@@ -142,6 +151,9 @@ def channel_overview(
             "env": [{"name": name, "example": example} for name, example in spec.env],
             "recommended": spec.recommended,
             "docs_anchor": spec.docs_anchor,
+            "guide_url": f"{GUIDE_URL}/{spec.id}",
+            "enabled": enabled,
+            "enable_command": enable_command,
             "configured": configured,
             "connected": connected,
         })

@@ -2,6 +2,7 @@ import * as api from "../api";
 import { loadPlugins } from "../data";
 import { getStrings, useStrings, type Strings } from "../i18n";
 import { IconClose } from "../icons";
+import { toolCopy } from "../lib/tool-copy";
 import {
   askConfirm, emptyMcpForm, emptySkillForm, getState, setState, showToast,
   useAppState, type McpForm, type SkillForm,
@@ -121,7 +122,7 @@ export function PluginsPanel() {
   const match = (t: any) =>
     !q || (t.name || "").toLowerCase().includes(q) || (t.description || "").toLowerCase().includes(q);
   const skills = (s.pluginsData.skills || []).filter(match);
-  const tools = (s.pluginsData.tools || []).filter(match);
+  const tools = (s.pluginsData.tools || []).filter(t => match(t) || match(toolCopy(t, s.lang)));
   const servers = (s.pluginsData.mcpServers || []).filter(match);
 
   return (
@@ -147,7 +148,7 @@ export function PluginsPanel() {
               className={"plugins-tab" + (s.pluginsTab === id ? " active" : "")}
               onClick={() => setState({ pluginsTab: id })}
             >
-              {label(S)}
+              <span>{label(S)}</span>
               <span className="plugin-badge">
                 {id === "skills" ? skills.length : id === "tools" ? tools.length : servers.length}
               </span>
@@ -193,18 +194,19 @@ export function PluginsPanel() {
           {s.pluginsTab === "tools" && (
             <div className="plugin-list">
               {!tools.length && <div className="settings-empty">{S.plugins.noTools}</div>}
-              {tools.map((t: any) => (
+              {tools.map((t: any) => { const copy = toolCopy(t, s.lang); return (
                 <div key={t.name} className="plugin-row">
                   <div className="plugin-row-main">
                     <div className="plugin-row-title">
-                      {t.name}
-                      {t.tool_group && <span className="plugin-loc">{t.tool_group}</span>}
+                      {copy.name}
+                      {copy.name !== t.name && <code className="plugin-trigger">{t.name}</code>}
+                      {copy.tool_group && <span className="plugin-loc">{copy.tool_group}</span>}
                       {t.is_read_only && <span className="plugin-loc ro">{S.plugins.readOnly}</span>}
                     </div>
-                    <div className="plugin-row-desc">{t.description}</div>
+                    <div className="plugin-row-desc">{copy.description}</div>
                   </div>
                 </div>
-              ))}
+              ); })}
             </div>
           )}
 
@@ -219,7 +221,7 @@ export function PluginsPanel() {
                       <div className="plugin-row-title">{t.name}<span className="plugin-loc">{t.type}</span></div>
                       <div className="plugin-row-desc">
                         {t.command ? `${t.command} ${(t.args || []).join(" ")}` : t.url}
-                        {(t.env_keys || []).length ? ` · env: ${(t.env_keys || []).join(", ")}` : ""}
+                        {(t.env_keys || []).length ? ` · ${S.plugins.mcpEnv}：${(t.env_keys || []).join(", ")}` : ""}
                       </div>
                     </div>
                     <div className="plugin-row-actions">
@@ -278,17 +280,17 @@ function McpFormView() {
           <input className="pf-input" placeholder={S.plugins.mcpArgsPlaceholder} value={f.args} onChange={(e) => patchMcp({ args: e.target.value })} />
         </>
       ) : (
-        <input className="pf-input" placeholder="url" value={f.url} onChange={(e) => patchMcp({ url: e.target.value })} />
+        <input className="pf-input" placeholder={S.plugins.mcpUrl} value={f.url} onChange={(e) => patchMcp({ url: e.target.value })} />
       )}
       <div className="pf-section">{S.plugins.mcpEnv}</div>
       {f.envRows.map((row, i) => (
         <div className="pf-env-row" key={i}>
-          <input className="pf-input pf-env-k" placeholder="KEY" value={row.key} onChange={(e) => {
+          <input className="pf-input pf-env-k" placeholder={S.plugins.envKey} value={row.key} onChange={(e) => {
             const envRows = f.envRows.slice();
             envRows[i] = { ...row, key: e.target.value };
             patchMcp({ envRows });
           }} />
-          <input className="pf-input pf-env-v" placeholder="value" value={row.value} onChange={(e) => {
+          <input className="pf-input pf-env-v" placeholder={S.plugins.envValue} value={row.value} onChange={(e) => {
             const envRows = f.envRows.slice();
             envRows[i] = { ...row, value: e.target.value };
             patchMcp({ envRows });

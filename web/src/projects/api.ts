@@ -2,19 +2,50 @@ import { type ApiResult, projectRequest } from "../api";
 
 export interface Project {
   project_id: string; name: string; description: string; role: string;
+  group_code: string | null;
+  channel: "reqflow" | "feishu" | "archived";
   state_version: number; message_count?: number; pending_count?: number;
 }
-export interface Member { member_id: string; display_name: string; role: string; account_id: string | null }
+export interface Member { member_id: string; display_name: string; role: string; account_id: string | null; active?: number }
 export interface Identity { member_id: string; tenant_key: string; external_user_id: string }
-export interface Binding { tenant_key: string; channel_id: string }
+export interface ExternalChat { tenant_key: string; channel_id: string }
 export interface ProjectDetail extends Project {
-  members: Member[]; identities: Identity[]; binding: Binding | null;
+  members: Member[]; identities: Identity[]; external_chat: ExternalChat | null;
   memory: { summary: string; cursor: number; version: number } | null;
+  workspace_path: string | null;
+  workspace_network_access: boolean;
 }
+export interface ProjectExecution {
+  execution_id: string; message_id: string; request: string; workspace_path: string;
+  status: string; result: string | null; error: string | null; created_at: number;
+  agent_id: string | null; native_run_id: string | null;
+  tools: { type: string; tool_name?: string; preview?: string; ok?: boolean; error?: string }[];
+}
+export const roles: Record<string, string> = { owner: "负责人", manager: "管理员", member: "成员" };
+export const analysisRoles: Record<string, string> = { knowledge: "资料检索", requirement: "需求分析", dependency: "依赖分析", risk: "风险分析", main: "综合提案" };
+export const operations: Record<string, string> = { create: "新增", update: "更新", delete: "删除" };
+export const levels: Record<string, string> = { low: "低", medium: "中", high: "高", critical: "严重" };
+export const objectStatuses: Record<string, string> = { open: "待处理", pending: "待确认", in_progress: "进行中", blocked: "受阻", done: "已完成", closed: "已关闭", cancelled: "已取消", resolved: "已解决" };
 export interface InboxMessage {
   seq: number; message_id: string; external_message_id: string; tenant_key: string;
   channel_id: string; sender_id: string; sender_name: string; member_id: string | null;
   display_name?: string; content: string; timestamp: number; received_at: number; trigger_kind: string;
+  source_channel?: "reqflow" | "feishu";
+}
+
+export interface GroupMessage {
+  seq: number; message_id: string; project_id: string; inbox_message_id: string | null;
+  sender_id: string; sender_name: string; display_name?: string;
+  kind: "user" | "assistant" | "system"; content: string; source_channel: string;
+  run_id: string | null; created_at: number; trigger_kind?: string | null;
+  client_key?: string | null; pending?: boolean;
+}
+export interface GroupFeed {
+  messages: GroupMessage[]; has_more: boolean; next_cursor: number; oldest_cursor: number;
+  viewer_account_id: string;
+}
+export interface GroupPostResult {
+  message: GroupMessage; duplicate: boolean; run: Run | null; execution: ProjectExecution | null;
 }
 export interface Content {
   title: string; description: string; status: string; acceptance: string[];
@@ -28,6 +59,8 @@ export interface Snapshot { summary: string; items: Item[]; uncertainties: strin
 export interface ChangeSet {
   change_set_id: string; run_id: string; status: string; base_version: number;
   snapshot: string; snapshot_hash: string; created_at: number;
+  item_reviews?: { item_index: number; decision: "approve" | "reject"; comment: string; reviewer_name: string; created_at: number }[];
+  item_comments?: { comment_id: string; item_index: number; comment: string; author_name: string; created_at: number }[];
 }
 export interface Run {
   run_id: string; request: string; status: string; error: string | null; result: string | null;
@@ -37,6 +70,30 @@ export interface Run {
 export interface AgentCall {
   call_id: string; role: string; status: string; input: string; output: string | null;
   error: string | null; elapsed: number | null;
+  native_agent_id?: string | null; native_run_id?: string | null;
+}
+
+export interface ProjectConnection {
+  connection_id: string; other_project_id: string; other_name: string;
+  requested_by_project: string; status: "pending" | "active" | "rejected" | "revoked";
+}
+export interface ProgressSnapshot {
+  project_id: string; name: string; state_version: number; generated_at: number;
+  counts: Record<string, number>; reason: string; objects_truncated: boolean;
+  approved_objects: { object_id: string; kind: string; title: string; status: string; level?: string | null }[];
+  analysis: { summary: string; change_set_id: string | null; authority: string } | null;
+  member_report?: { summary: string; authority: string };
+}
+export interface ProgressFeed {
+  own: ProgressSnapshot;
+  received: { seq: number; source_ref: string; source_project_id: string; received_at: number; snapshot: ProgressSnapshot }[];
+  next_cursor: number;
+}
+export interface ProjectEvent {
+  seq: number; kind: string; status: string; created_at: number; run_id: string | null; payload: Record<string, unknown>;
+}
+export interface Delivery {
+  outbox_id: string; channel: string; status: string; attempts: number; last_error: string | null;
 }
 export interface History {
   history_id: string; kind: string; operation: string; object_id: string; approved_by: string;
@@ -63,6 +120,6 @@ export const kinds: Record<string, string> = {
   requirement: "需求", decision: "决策", dependency: "依赖", risk: "风险", task: "任务", open_question: "待确认",
 };
 export const statuses: Record<string, string> = {
-  queued: "等待整理", running: "正在分析", succeeded: "已完成", failed: "失败",
-  pending_review: "待审批", applied: "已生效", rejected: "已驳回", stale: "已过期",
+  queued: "等待整理", running: "正在分析", succeeded: "已完成", failed: "失败", cancelled: "已取消",
+  pending_review: "待审批", applied: "已生效", partially_applied: "部分生效", rejected: "已驳回", stale: "已过期",
 };

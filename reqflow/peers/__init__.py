@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from reqflow.config import REQFLOW_CACHE_DIR
 from reqflow.utils.log import logger
+from reqflow.utils.process import is_process_alive as _pid_alive
 
 if TYPE_CHECKING:
     from reqflow.peers.git_state import GitState
@@ -135,21 +136,6 @@ def default_peer_name(cwd: Optional[str], peer_id: str) -> str:
     folder = Path(os.path.realpath(os.path.expanduser(cwd or os.getcwd()))).name
     slug = _SLUG_RE.sub("-", folder.lower()).strip("-") or "session"
     return f"{slug}-{peer_id[:2]}"
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        # Owned by another user: alive, just not ours to signal.
-        return True
-    except OSError:
-        return False
-    return True
 
 
 def _guess_cli_log_file(pid: int) -> Optional[str]:

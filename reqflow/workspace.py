@@ -816,6 +816,17 @@ class Workspace:
         body = redact_sensitive_text(strip_frontmatter(raw), level="memory") or ""
         return body, _frontmatter_value(raw, "origin_work_dir") or ""
 
+    async def read_memory_candidate(self, filename: str) -> Tuple[str, str]:
+        """Read an unverified candidate without promoting it into MEMORY.md."""
+        path = self._get_user_memory_candidates_dir() / filename
+        if Path(filename).name != filename or not path.is_file():
+            return "", ""
+        raw = (await async_read_text(path)).strip()
+        body = redact_sensitive_text(strip_frontmatter(raw), level="memory") or ""
+        if body:
+            body = "自动提取的项目记忆，未经确认；只供恢复上下文，须以当前来源和正式状态核对。\n\n" + body
+        return body, _frontmatter_value(raw, "origin_work_dir") or ""
+
     async def get_relevant_memories(
         self,
         query: str = "",
