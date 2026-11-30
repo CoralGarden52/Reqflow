@@ -289,8 +289,8 @@ async def test_group_knowledge_reader_uses_the_project_wiki_snapshot(library, mo
 
 
 @pytest.mark.parametrize("extension", ["pdf", "docx", "xlsx", "pptx", "html"])
-def test_markitdown_converts_real_documents(tmp_path, extension):
-    pytest.importorskip("markitdown")
+def test_docling_converts_real_documents(tmp_path, extension):
+    pytest.importorskip("docling")
     phrase = "ReqFlow document extraction proof"
     path = tmp_path / ("source." + extension)
     if extension == "pdf":

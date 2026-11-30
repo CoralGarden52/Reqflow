@@ -97,7 +97,7 @@ class WorkspaceStore:
         return dict(db.execute("SELECT * FROM project_executions WHERE execution_id=?", (eid,)).fetchone())
 
     def executions(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             rows = [dict(r) for r in db.execute("SELECT * FROM project_executions WHERE project_id=? ORDER BY created_at DESC LIMIT 50",
                                                (project_id,))]

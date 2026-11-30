@@ -140,11 +140,11 @@ class WikiKnowledgeStore:
             return {"query_id": query_id, "project_id": project_id, "question": question, "sources_only": sources_only,
                     "sources": sources, "pages": pages, "relations": relations}
 
-    def claim_wiki_query(self):
+    def claim_wiki_query(self, query_id=None):
         with self.connection() as db:
             row = db.execute("""SELECT q.* FROM project_wiki_queries q WHERE status='pending' AND NOT EXISTS
                 (SELECT 1 FROM project_wiki_queries active WHERE active.project_id=q.project_id AND active.status='running')
-                ORDER BY created_at LIMIT 1""").fetchone()
+                AND (? IS NULL OR q.query_id=?) ORDER BY created_at LIMIT 1""", (query_id, query_id)).fetchone()
             if row is None:
                 return None
             member = db.execute("SELECT account_id FROM members WHERE member_id=? AND active=1", (row["created_by"],)).fetchone()

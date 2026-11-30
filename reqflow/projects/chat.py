@@ -22,7 +22,7 @@ COMMAND = re.compile(r"^/reqflow(?:\s|$)", re.IGNORECASE)
 
 class ChatStore:
     def update_cursor(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             self.require_channel(db, project_id, "reqflow")
             row = db.execute("""SELECT
@@ -111,7 +111,7 @@ class ChatStore:
             return {"message": message, "duplicate": False, "run": run, "execution": execution}
 
     def chat_feed(self, project_id, account_id, after=0, before=0, limit=80):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             self.require_channel(db, project_id, "reqflow")
             if after and before:

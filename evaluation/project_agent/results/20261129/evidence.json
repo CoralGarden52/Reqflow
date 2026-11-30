@@ -1,0 +1,312 @@
+{
+  "live": {
+    "multi": {
+      "total": 12,
+      "succeeded": 9,
+      "contract_success_rate": 0.75,
+      "workflow_completed": 10,
+      "fact_hits": 12,
+      "fact_total": 17,
+      "fact_coverage": 0.7058823529411765,
+      "mean_duration_s": 32.96213200005392,
+      "p50_duration_s": 33.026549050118774,
+      "p95_duration_s": 78.70158149953932,
+      "mean_proposal_items": 1,
+      "successful_role_calls": 44,
+      "failed_role_calls": 4,
+      "failed_cases": [
+        {
+          "id": "p01",
+          "checks": [
+            "item_count",
+            "fact:csv_export",
+            "fact:admin_only",
+            "fact:statistics_api",
+            "workflow_completed",
+            "required_roles_completed",
+            "approval_not_required_or_run_failed"
+          ]
+        },
+        {
+          "id": "p04",
+          "checks": [
+            "item_count",
+            "kind_boundary"
+          ]
+        },
+        {
+          "id": "p08",
+          "checks": [
+            "item_count",
+            "fact:invoice_feature",
+            "fact:tax_api",
+            "workflow_completed",
+            "required_roles_completed",
+            "approval_not_required_or_run_failed"
+          ]
+        }
+      ]
+    },
+    "single": {
+      "total": 12,
+      "succeeded": 12,
+      "contract_success_rate": 1.0,
+      "workflow_completed": 12,
+      "fact_hits": 17,
+      "fact_total": 17,
+      "fact_coverage": 1.0,
+      "mean_duration_s": 19.28683443328676,
+      "p50_duration_s": 17.161236949730664,
+      "p95_duration_s": 51.544539999216795,
+      "mean_proposal_items": 1.0833333333333333,
+      "successful_role_calls": 12,
+      "failed_role_calls": 1,
+      "failed_cases": []
+    }
+  },
+  "manifest": {
+    "git_head": "04330f885ce2abf1a95e8209efe120075e697739",
+    "working_tree_diff_sha256": "9b2c59abb9491167532393ccf2669fa6fb29ece92b87821bfff54ffe174b4fc4",
+    "dataset_sha256": "26b1a6602ef491c5bb856b1ec80191d91b98640a2bf0f5f535f367c153ada6ac",
+    "runner_sha256": "1a69ab04806db7577728babb63fca553393e6905cec0b72938ee39f2f240e49b",
+    "python": "3.13.9",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "started_at": "2026-11-29T12:30:26.808464+00:00",
+    "model": "deepseek-v4-flash",
+    "provider": "deepseek",
+    "max_output_tokens": 4096,
+    "systems": [
+      "single",
+      "multi"
+    ],
+    "concurrency": 2,
+    "role_timeout_s": 180,
+    "scope": "native governance/store/service; lexical contracts; no external channel or browser"
+  },
+  "contracts": {
+    "counts": {
+      "passed": 196,
+      "skipped": 3
+    },
+    "passed_by_module": {
+      "tests.gateway.test_project_agent_runtime": 9,
+      "tests.gateway.test_project_broker_workers": 10,
+      "tests.gateway.test_project_channel_isolation": 8,
+      "tests.gateway.test_project_collaboration": 14,
+      "tests.gateway.test_project_durability": 18,
+      "tests.gateway.test_project_governance": 26,
+      "tests.gateway.test_project_group_access": 3,
+      "tests.gateway.test_project_item_approvals": 10,
+      "tests.gateway.test_project_knowledge_reader": 7,
+      "tests.gateway.test_project_library": 22,
+      "tests.gateway.test_project_live_updates": 5,
+      "tests.gateway.test_project_native_chat": 13,
+      "tests.gateway.test_project_presentation": 11,
+      "tests.gateway.test_project_rename": 2,
+      "tests.gateway.test_project_wiki_fact_notes": 6,
+      "tests.gateway.test_project_wiki_knowledge": 10,
+      "tests.gateway.test_project_worker_performance": 4,
+      "tests.gateway.test_project_workspace": 6,
+      "tests.gateway.test_project_workspace_reader": 6,
+      "tests.gateway.test_feishu_connection_retry": 6
+    },
+    "skips": [
+      {
+        "name": "test_real_redis_cache_invalidates_after_member_removal",
+        "reason": "Set REQFLOW_TEST_REDIS_URL for isolated Redis integration"
+      },
+      {
+        "name": "test_real_redis_wakes_another_store_without_forwarding_chat_contents",
+        "reason": "Set REQFLOW_TEST_REDIS_URL for isolated Redis integration"
+      },
+      {
+        "name": "test_native_library_tools_deny_path_workdir_glob_and_symlink_escape",
+        "reason": "Creating symbolic links requires host privileges"
+      }
+    ]
+  },
+  "redis": {
+    "counts": {
+      "passed": 2
+    },
+    "passed_by_module": {
+      "tests.gateway.test_project_broker_workers": 2
+    },
+    "skips": []
+  },
+  "scorer": {
+    "counts": {
+      "passed": 6
+    },
+    "passed_by_module": {
+      "evaluation.project_agent.test_scoring": 6
+    },
+    "skips": []
+  },
+  "archives": {
+    "polyglot_reqflow": {
+      "total": 34,
+      "passed": 34,
+      "accuracy": 100.0,
+      "mean_duration_s": 43.69,
+      "sum_input_tokens": 1236109,
+      "model": "deepseek-v4-flash-official",
+      "path": "evaluation/code_benchmark/results/20260819-195326-polyglot"
+    },
+    "polyglot_codex": {
+      "total": 34,
+      "passed": 34,
+      "accuracy": 100.0,
+      "mean_duration_s": 68.6,
+      "sum_input_tokens": 2848928,
+      "model": "deepseek-v4-flash-official",
+      "path": "evaluation/code_benchmark/results/20260817-215956-polyglot"
+    },
+    "dabench_reqflow": {
+      "total": 257,
+      "passed": 220,
+      "accuracy": 85.6,
+      "mean_duration_s": 12.61,
+      "sum_input_tokens": 3872210,
+      "model": "deepseek-v4-flash-official",
+      "path": "evaluation/code_benchmark/results/20260820-153724-dabench"
+    },
+    "dabench_codex": {
+      "total": 257,
+      "passed": 215,
+      "accuracy": 83.66,
+      "mean_duration_s": 25.72,
+      "sum_input_tokens": 13022389,
+      "model": "deepseek-v4-flash-official",
+      "path": "evaluation/code_benchmark/results/20260820-134628-dabench"
+    }
+  },
+  "performance": {
+    "aggregation": "median of three per-run P95 values, 400 HTTP requests per run; throughput is the median of three batch rates",
+    "baseline_revision": "04330f885ce2abf1a95e8209efe120075e697739",
+    "metrics": {
+      "http_p95_ms": {
+        "before": 283.96719973534346,
+        "after": 31.39709960669279,
+        "improvement_percent": 88.94340626806378
+      },
+      "wiki_queue_p95_ms": {
+        "before": 131.13379944115877,
+        "after": 0.11810008436441422,
+        "improvement_percent": 99.9099392491732
+      },
+      "sqlite_contended_begin_p95_ms": {
+        "before": 49.355399794876575,
+        "after": 0.007899478077888489,
+        "improvement_percent": 99.98399470349604
+      },
+      "notification_p95_ms": {
+        "before": 1078.129000030458,
+        "after": 335.9434995800257,
+        "improvement_percent": 68.84013883584107
+      },
+      "completed_per_minute": {
+        "before": 1274.809993478673,
+        "after": 4171.19390659844,
+        "improvement_percent": 227.20122433431658
+      }
+    },
+    "files": {
+      "before": [
+        "project-workers-before-final-1.json",
+        "project-workers-before-final-2.json",
+        "project-workers-before-final-3.json"
+      ],
+      "after": [
+        "project-workers-after-final-1.json",
+        "project-workers-after-final-2.json",
+        "project-workers-after-final-3.json"
+      ]
+    },
+    "source_tree_sha256": {
+      "before": "008f4e7e85653905883331622dcc99f7b01e24d632c0afe6aeb363b405812ad4",
+      "after": "96898f159cbedaeccc1352e06a05588b5a40a7600c0ff09ca6c15cb56a11cd68"
+    }
+  },
+  "broker": {
+    "scope": "Real RabbitMQ, Redis and five OS worker processes; simulated model=40ms/channel=25ms",
+    "workers": {
+      "dispatcher": 9804,
+      "documents": 39348,
+      "wiki": 35000,
+      "governance": 33120,
+      "notifications": 64852
+    },
+    "successful_runs": 8,
+    "parsed_documents": 4,
+    "wiki_jobs": 12,
+    "sent_notifications": 32,
+    "elapsed_seconds": 5.603758200071752,
+    "worker_queue_p95_ms": 3879.673719406128,
+    "notification_end_to_end_p95_ms": 4557.751655578613,
+    "completed_jobs_per_minute": 599.5976057562543,
+    "crash_recovery_seconds": 6.797710699960589,
+    "recovered_run_count": 1,
+    "recovery_job_attempts": 2,
+    "recovery_reply_count": 1
+  },
+  "memory_smoke": {
+    "canonical_only": {
+      "count": 2.0,
+      "answer_contains_gold": 0.5,
+      "evidence_recall": 0.5,
+      "decision_accuracy": 0.5,
+      "unsupported_answer_rate": 0.0
+    },
+    "summary_only": {
+      "count": 2.0,
+      "answer_contains_gold": 0.5,
+      "evidence_recall": 0.5,
+      "decision_accuracy": 0.5,
+      "unsupported_answer_rate": 0.0
+    },
+    "raw_rag": {
+      "count": 2.0,
+      "answer_contains_gold": 0.5,
+      "evidence_recall": 0.5,
+      "decision_accuracy": 0.0,
+      "unsupported_answer_rate": 0.0
+    },
+    "reconcile_mem": {
+      "count": 2.0,
+      "answer_contains_gold": 1.0,
+      "evidence_recall": 1.0,
+      "decision_accuracy": 0.5,
+      "unsupported_answer_rate": 0.0
+    }
+  },
+  "dabench_pairing": {
+    "both_correct": 205,
+    "reqflow_only": 15,
+    "codex_only": 10,
+    "both_wrong": 27
+  },
+  "source_sha256": {
+    "evaluation/project_agent/results/20261129/live/manifest.json": "25316194981b699ca89d44a15eefe494214529efa4fa507ca847897d3b2ff671",
+    "evaluation/project_agent/results/20261129/live/predictions.jsonl": "28eeaecc48e429a2137e76ac0273061c7f1affa4502ec2d8a07ce16732560b5b",
+    "evaluation/project_agent/results/20261129/contracts.xml": "6f50553cce56ac97ee500980a574933c3d07989c946edbd65674b51828b22328",
+    "evaluation/project_agent/results/20261129/redis.xml": "4e1d38c26bead09ffd9837f109719512ed021d0a05ba99bb0b6b403a8bdc9845",
+    "evaluation/project_agent/results/20261129/scorer.xml": "46e5a987a9e8900e77be0c21cbd091efbf7b70b7cc6f30a5e81e006e1d545ae5",
+    "evaluation/code_benchmark/results/20260819-195326-polyglot/summary.json": "97b0b4f19d4d2129d0159e45b6a794480f4b8e0e8c4e47907a5e7cc84dbcb300",
+    "evaluation/code_benchmark/results/20260819-195326-polyglot/predictions.jsonl": "8bd0576fd76bed550a17fb41d9c76a6f1f575ff01e5c8e8a471f310055cdcb5b",
+    "evaluation/code_benchmark/results/20260817-215956-polyglot/summary.json": "28e895d814eab4fcfa6f4bf87a5c144c16647883ef0d0ace730fe7ba6aeda3f7",
+    "evaluation/code_benchmark/results/20260817-215956-polyglot/predictions.jsonl": "e74adba68da3c1094d65c993b6bcf19c757ca1dc7941413b9aaaacca9d224b49",
+    "evaluation/code_benchmark/results/20260820-153724-dabench/summary.json": "dd87104e08bdc0597ed175c96895e2a33ca9139c7b4789fea5dde2eecad7b6b5",
+    "evaluation/code_benchmark/results/20260820-153724-dabench/predictions.jsonl": "d8d56d61fd8bea5b29965fa07c6ba114d29d8a75d9fec9dc4ad1abd79652cf81",
+    "evaluation/code_benchmark/results/20260820-134628-dabench/summary.json": "8ed46ada003fc901cb5e7ad210405c645b44e3ed2a8f10e87831f4afc89023ba",
+    "evaluation/code_benchmark/results/20260820-134628-dabench/predictions.jsonl": "5098d80374be4e0cc7fe71f2841705124c142b87f9cbcd42cacd09f4acd6fd0b",
+    "docs/benchmarks/project-workers-summary.json": "e3decc291803c3a29edbaa46482875d50ecbf98b242cb933bac6b52087ddc491",
+    "docs/benchmarks/project-workers-broker.json": "c0ac5fc47f1a0416597449c924e85bb3780df5d9b0c6a4185532a67a7b1f2b8a",
+    "docs/benchmarks/project-workers-before-final-1.json": "72cf014d19e409a1eedc2cc603387daa1942f71f49aeb9df975fe1cd3a30649c",
+    "docs/benchmarks/project-workers-before-final-2.json": "05f8f067ae5dc2f90f3e29501beba3b1101a8be48c19bee06ba05f7597124978",
+    "docs/benchmarks/project-workers-before-final-3.json": "423371a36603179eb3d42a9e2b614c083877f7fb458462ba9e28dbde72d25a2d",
+    "docs/benchmarks/project-workers-after-final-1.json": "d314cff2060dbc9f9f52e729ef458aa65c6894c08a3e39f893624bbe55cd3351",
+    "docs/benchmarks/project-workers-after-final-2.json": "b6988032e9e0819c8999af7f6bc41dff82bbc0ea1a58154910232bca0581f4d5",
+    "docs/benchmarks/project-workers-after-final-3.json": "743f6e59b4da8bddd7311ece550f467d8c85bbea265eae259d4e9e3e0a825e69"
+  }
+}

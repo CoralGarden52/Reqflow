@@ -53,7 +53,7 @@ async def delete_work_item(project_id: str, item_id: str, request: Request, svc:
 
 @router.get("/dashboard")
 async def dashboard(project_id: str, request: Request, svc: ProjectDependency):
-    return svc.store.collaboration_dashboard(project_id, account(request))
+    return await svc.cached_read(svc.store.collaboration_dashboard, project_id, account(request))
 
 
 @router.get("/notes")

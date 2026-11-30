@@ -1,0 +1,18 @@
+{
+  "phase": "redis-and-scheduling",
+  "python": "3.13.9",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "scope": "Isolated application microbenchmark; simulated parser and channel, no model calls",
+  "http_p95_ms": 144.07330006361008,
+  "sqlite_begin_p95_ms": 1.5902994200587273,
+  "http_requests": 120,
+  "sqlite_transactions": 128,
+  "wiki_queue_p95_ms": 0.13349950313568115,
+  "queue_samples": 8,
+  "simulated_document_ms": 120,
+  "notification_p95_ms": 364.93430007249117,
+  "completed_per_minute": 3812.170147191939,
+  "notifications": 24,
+  "simulated_send_ms": 25,
+  "delivery_elapsed_seconds": 0.37773759942501783
+}

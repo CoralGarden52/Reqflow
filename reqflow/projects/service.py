@@ -1,6 +1,8 @@
 """Inbound routing, durable governance, explicit project execution, and replies."""
 import asyncio
+import os
 import re
+from contextlib import asynccontextmanager
 
 from reqflow.utils.log import logger
 
@@ -24,23 +26,32 @@ class ProjectService:
         self._workspace_locks = {}
         self._tasks = {}
         self._notifications = set()
+        self._reads = {}
         self.transport = ProjectPeerTransport(store)
         self._delivery_lock = asyncio.Lock()
         self._worker = None
         self._closing = False
+        self._started = False
+        self.external_workers = bool(os.getenv("REQFLOW_RABBITMQ_URL"))
         from .library_worker import ProjectLibraryWorker
         self.library = ProjectLibraryWorker(store)
+        from .infrastructure import ProjectInfrastructure
+        self.infrastructure = ProjectInfrastructure(store)
 
     def start(self):
-        if self._worker is not None and not self._worker.done():
+        if self._started:
             return
+        self._started = True
         self._closing = False
-        self.library.start()
-        for run in self.store.recover():
-            self.schedule(run)
+        self.infrastructure.start()
+        if not self.external_workers:
+            self.library.start()
+            for run in self.store.recover():
+                self.schedule(run)
         for execution in self.store.recover_executions():
             self.schedule_execution(execution)
-        self._worker = asyncio.create_task(self._run_delivery_worker())
+        if not self.external_workers:
+            self._worker = asyncio.create_task(self._run_delivery_worker())
 
     async def close(self):
         self._closing = True
@@ -50,8 +61,33 @@ class ProjectService:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self._reads:
+            await asyncio.gather(*self._reads.values(), return_exceptions=True)
         self.transport.close()
         self._worker = None
+        self._started = False
+        await self.infrastructure.close()
+
+    async def cached_read(self, method, *args):
+        if self.infrastructure.cache is None:
+            return await asyncio.to_thread(method, *args)
+        stamp = await asyncio.to_thread(self.store.cache_stamp)
+        key = (stamp, method.__name__, args)
+        task = self._reads.get(key)
+        if task is None:
+            task = asyncio.create_task(asyncio.to_thread(self.infrastructure.read_at, stamp, method, *args))
+            self._reads[key] = task
+            task.add_done_callback(lambda _, key=key: self._reads.pop(key, None))
+        return await asyncio.shield(task)
+
+    @asynccontextmanager
+    async def project_resource(self, project_id):
+        if not self.external_workers:
+            yield
+            return
+        from .jobs import WorkerJobs
+        async with WorkerJobs(self.store).project_resource(project_id):
+            yield
 
     async def _run_delivery_worker(self):
         while True:
@@ -62,42 +98,55 @@ class ProjectService:
             await asyncio.sleep(1)
 
     async def flush_outbox(self):
+        if self.external_workers:
+            return
         async with self._delivery_lock:
             self.transport.sync()
             self.transport.receive()
-            # Bounded batches let shutdown and other projects make progress.
-            for _ in range(50):
-                delivery = self.store.claim_delivery()
-                if delivery is None:
+            remaining = 50
+            while remaining:
+                batch, projects = [], []
+                for _ in range(min(8, remaining)):
+                    delivery = self.store.claim_delivery(exclude_projects=projects)
+                    if delivery is None:
+                        break
+                    batch.append(delivery)
+                    projects.append(delivery["project_id"])
+                if not batch:
                     break
-                try:
-                    if delivery["channel"] in ("reqflow", "feishu"):
-                        delivery["body"] = public_text(delivery["body"])
-                    if delivery["channel"] == "reqflow":
-                        self.store.deliver_chat(delivery)
-                    elif delivery["channel"] == "project_peer":
-                        self.transport.send(delivery)
-                    else:
-                        target = delivery["target"]
-                        # A queued message must not leak into a newly configured Feishu app.
-                        from reqflow.gateway.channels.base import ChannelType
-                        channel = self.channel_manager.get_channel(ChannelType.FEISHU)
-                        if channel is not None and isinstance(getattr(channel, "app_id", None), str) and channel.app_id != target["tenant_key"]:
-                            raise RuntimeError("Feishu application identity changed; delivery refused")
-                        success = await asyncio.wait_for(self.channel_manager.send("feishu", target["channel_id"],
-                            delivery["body"], reply_to=target.get("reply_to")), timeout=30)
-                        if not success:
-                            raise RuntimeError("飞书拒绝发送或连接不可用。")
-                except asyncio.CancelledError:
-                    raise  # The delivery lease expires and is retried after restart.
-                except Exception as exc:
-                    from reqflow.security.redact import redact_sensitive_text
-                    self.store.finish_delivery(delivery, error=redact_sensitive_text(str(exc)))
-                else:
-                    self.store.finish_delivery(delivery, queued=delivery["channel"] == "project_peer")
+                await asyncio.gather(*(self.send_delivery(delivery) for delivery in batch))
+                remaining -= len(batch)
             self.transport.receive()
 
+    async def send_delivery(self, delivery):
+        try:
+            if delivery["channel"] in ("reqflow", "feishu"):
+                delivery["body"] = public_text(delivery["body"])
+            if delivery["channel"] == "reqflow":
+                self.store.deliver_chat(delivery)
+            elif delivery["channel"] == "project_peer":
+                self.transport.send(delivery)
+            else:
+                from reqflow.gateway.channels.base import ChannelType
+                channel = self.channel_manager.get_channel(ChannelType.FEISHU)
+                target = delivery["target"]
+                if channel is not None and isinstance(getattr(channel, "app_id", None), str) and channel.app_id != target["tenant_key"]:
+                    raise RuntimeError("Feishu application identity changed; delivery refused")
+                success = await asyncio.wait_for(self.channel_manager.send("feishu", target["channel_id"],
+                    delivery["body"], reply_to=target.get("reply_to")), timeout=30)
+                if not success:
+                    raise RuntimeError("飞书拒绝发送或连接不可用。")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            from reqflow.security.redact import redact_sensitive_text
+            self.store.finish_delivery(delivery, error=redact_sensitive_text(str(exc)))
+        else:
+            self.store.finish_delivery(delivery, queued=delivery["channel"] == "project_peer")
+
     def schedule(self, run):
+        if self.external_workers:
+            return
         existing = self._tasks.get(run["run_id"])
         if run["status"] != "queued":
             return
@@ -184,7 +233,7 @@ class ProjectService:
         eid = execution["execution_id"]
         project_lock = self._locks.setdefault(execution["project_id"], asyncio.Lock())
         workspace_lock = self._workspace_locks.setdefault(execution["workspace_path"], asyncio.Lock())
-        async with project_lock, workspace_lock:
+        async with project_lock, workspace_lock, self.project_resource(execution["project_id"]):
             try:
                 context = self.store.begin_execution(eid)
                 if context is None:

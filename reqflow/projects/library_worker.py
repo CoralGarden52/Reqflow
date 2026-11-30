@@ -14,6 +14,7 @@ class ProjectLibraryWorker:
         self.store = store
         self.compiler = compiler or WikiCompiler(store)
         self.task = None
+        self.parses = {}
         self.compilations = {}
         self.queries = {}
         self.query_runner = WikiQueryRunner(store)
@@ -23,7 +24,8 @@ class ProjectLibraryWorker:
         self.task = asyncio.create_task(self.run())
 
     async def close(self):
-        tasks = [*self.compilations.values(), *self.queries.values(), *([self.task] if self.task else [])]
+        tasks = [*self.parses.values(), *self.compilations.values(), *self.queries.values(),
+                 *([self.task] if self.task else [])]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -32,9 +34,13 @@ class ProjectLibraryWorker:
     async def run(self):
         while True:
             try:
-                document = self.store.claim_document()
-                if document:
-                    await self.parse(document)
+                if len(self.parses) < 2:
+                    document = self.store.claim_document()
+                    if document:
+                        task = asyncio.create_task(self.parse(document))
+                        document_id = document["document_id"]
+                        self.parses[document_id] = task
+                        task.add_done_callback(lambda _, did=document_id: self.parses.pop(did, None))
                 # Different projects may compile concurrently; one project remains serial.
                 if len(self.compilations) < 2:
                     job = self.store.claim_wiki_job(exclude=self.compilations, settle_seconds=5)

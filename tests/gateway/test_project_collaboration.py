@@ -1,4 +1,5 @@
 """Native work views share records, permissions and durable versions."""
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from reqflow.gateway import deps
 from reqflow.gateway.routes import project_collaboration, projects
 from reqflow.projects.models import ProjectError
+from reqflow.projects.service import ProjectService
 from reqflow.projects.store import ProjectStore
 
 
@@ -19,7 +21,8 @@ def workspace(tmp_path, monkeypatch):
     member = store.add_member(pid, "owner", {"display_name": "成员", "role": "member", "account_id": "member"})
     other = store.create_project("owner", "独立项目")["project_id"]
     feishu = store.feishu_project("owner", "app", "chat")["project_id"]
-    monkeypatch.setattr(deps, "project_service", SimpleNamespace(store=store))
+    service = ProjectService(store, SimpleNamespace())
+    monkeypatch.setattr(deps, "project_service", service)
     monkeypatch.setattr(project_collaboration, "account", lambda request: request.headers.get("x-test-account", "owner"))
     app = FastAPI()
 
@@ -32,6 +35,7 @@ def workspace(tmp_path, monkeypatch):
     with TestClient(app) as client:
         yield SimpleNamespace(store=store, pid=pid, other=other, feishu=feishu,
                               member=member, client=client, url=f"/api/projects/{pid}")
+    asyncio.run(service.close())
 
 
 def test_task_versions_dates_and_project_assignees(workspace):

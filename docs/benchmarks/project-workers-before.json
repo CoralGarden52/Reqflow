@@ -1,0 +1,18 @@
+{
+  "phase": "before",
+  "python": "3.13.9",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "scope": "Isolated application microbenchmark; simulated parser and channel, no model calls",
+  "http_p95_ms": 59.31409914046526,
+  "sqlite_begin_p95_ms": 11.609500274062157,
+  "http_requests": 120,
+  "sqlite_transactions": 120,
+  "wiki_queue_p95_ms": 128.37910000234842,
+  "queue_samples": 8,
+  "simulated_document_ms": 120,
+  "notification_p95_ms": 1043.5119001194835,
+  "completed_per_minute": 1308.5389431369429,
+  "notifications": 24,
+  "simulated_send_ms": 25,
+  "delivery_elapsed_seconds": 1.1004640003666282
+}

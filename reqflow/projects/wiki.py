@@ -68,7 +68,7 @@ class WikiStore:
                                 for source in self._library_sources(db, project_id)]}
 
     def wiki_page(self, project_id, account_id, page_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self._collaborator(db, project_id, account_id)
             page = self._owned_row(db, "project_wiki_pages", "page_id", project_id, page_id)
             if page["archived"]:
@@ -85,7 +85,7 @@ class WikiStore:
             return page
 
     def wiki_revision(self, project_id, account_id, page_id, version):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self._collaborator(db, project_id, account_id)
             self._owned_row(db, "project_wiki_pages", "page_id", project_id, page_id)
             row = db.execute("SELECT * FROM project_wiki_revisions WHERE page_id=? AND version=?", (page_id, version)).fetchone()
@@ -155,13 +155,13 @@ class WikiStore:
         self.export_library(project_id)
         return {"status": "deleted"}
 
-    def claim_wiki_job(self, exclude=(), settle_seconds=0):
+    def claim_wiki_job(self, exclude=(), settle_seconds=0, job_id=None):
         with self.connection() as db:
             rows = db.execute("""SELECT * FROM project_wiki_jobs AS jobs WHERE status='pending' AND NOT EXISTS
                 (SELECT 1 FROM project_documents AS docs WHERE docs.project_id=jobs.project_id
                  AND docs.status IN ('pending','processing')) AND NOT EXISTS
                 (SELECT 1 FROM project_wiki_jobs AS active WHERE active.project_id=jobs.project_id
-                 AND active.status='running') ORDER BY created_at""").fetchall()
+                 AND active.status='running') AND (? IS NULL OR jobs.job_id=?) ORDER BY created_at""", (job_id, job_id)).fetchall()
             row = next((row for row in rows if row["project_id"] not in exclude and (
                 row["reason"] != "chat_message" or db.execute(
                     "SELECT max(received_at) FROM inbox WHERE project_id=?", (row["project_id"],)).fetchone()[0] <= time.time() - settle_seconds)), None)
@@ -252,7 +252,7 @@ class WikiStore:
                        (job_id, json.dumps(record, ensure_ascii=False, default=str), time.time()))
 
     def wiki_job(self, project_id, account_id, job_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self._collaborator(db, project_id, account_id)
             job = self._owned_row(db, "project_wiki_jobs", "job_id", project_id, job_id)
             job["tools"] = [json.loads(row[0]) for row in db.execute(

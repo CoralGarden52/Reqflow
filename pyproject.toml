@@ -55,7 +55,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-documents = ["markitdown[pdf,docx,xlsx,pptx]>=0.1.9,<1"]
+documents = ["docling>=2.154,<3"]
 
 # ═══════════════════════════════════════════════════════════
 # Model providers (OpenAI / Anthropic 默认装；其他按需)
@@ -185,6 +185,7 @@ vectordbs = [
 postgres = ["psycopg[binary]>=3.1", "sqlalchemy>=2.0"]
 mysql    = ["pymysql>=1.1", "sqlalchemy>=2.0"]
 redis    = ["redis>=5.0"]
+workers  = ["redis>=5.0,<8", "aio-pika>=9.5,<10"]
 mongo    = ["pymongo>=4.6"]
 storage  = [
     "reqflow[sql]",
@@ -270,6 +271,7 @@ dev = [
 [project.scripts]
 reqflow = "reqflow.cli.main:main"
 reqflow-gateway = "reqflow.gateway.main:main"
+reqflow-worker = "reqflow.projects.worker:main"
 
 [project.urls]
 Homepage      = "https://github.com/shibing624/reqflow"

@@ -1,0 +1,30 @@
+{
+  "canonical_only": {
+    "count": 2.0,
+    "answer_contains_gold": 0.5,
+    "evidence_recall": 0.5,
+    "decision_accuracy": 0.5,
+    "unsupported_answer_rate": 0.0
+  },
+  "summary_only": {
+    "count": 2.0,
+    "answer_contains_gold": 0.5,
+    "evidence_recall": 0.5,
+    "decision_accuracy": 0.5,
+    "unsupported_answer_rate": 0.0
+  },
+  "raw_rag": {
+    "count": 2.0,
+    "answer_contains_gold": 0.5,
+    "evidence_recall": 0.5,
+    "decision_accuracy": 0.0,
+    "unsupported_answer_rate": 0.0
+  },
+  "reconcile_mem": {
+    "count": 2.0,
+    "answer_contains_gold": 1.0,
+    "evidence_recall": 1.0,
+    "decision_accuracy": 0.5,
+    "unsupported_answer_rate": 0.0
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "git_head": "04330f885ce2abf1a95e8209efe120075e697739",
+  "working_tree_diff_sha256": "9b2c59abb9491167532393ccf2669fa6fb29ece92b87821bfff54ffe174b4fc4",
+  "dataset_sha256": "26b1a6602ef491c5bb856b1ec80191d91b98640a2bf0f5f535f367c153ada6ac",
+  "runner_sha256": "1a69ab04806db7577728babb63fca553393e6905cec0b72938ee39f2f240e49b",
+  "python": "3.13.9",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "started_at": "2026-11-29T12:30:26.808464+00:00",
+  "model": "deepseek-v4-flash",
+  "provider": "deepseek",
+  "max_output_tokens": 4096,
+  "systems": [
+    "single",
+    "multi"
+  ],
+  "concurrency": 2,
+  "role_timeout_s": 180,
+  "scope": "native governance/store/service; lexical contracts; no external channel or browser"
+}

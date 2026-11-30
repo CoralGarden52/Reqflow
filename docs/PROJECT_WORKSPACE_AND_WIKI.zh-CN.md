@@ -27,7 +27,7 @@ Wiki 已升级为分类知识、增量摄入、图谱、问答和维护组成的
 
 ## 文档格式与安装
 
-支持 PDF、TXT、Markdown、CSV、JSON、HTML、DOCX、XLSX、PPTX。TXT 等文本格式支持 UTF-8、UTF-8 BOM 和 GB18030；JSON 校验后转为可读文本。Office 和 PDF 使用 Microsoft MarkItDown 解析，关闭插件，不配置解析用的额外模型或外部 OCR。
+支持 PDF、TXT、Markdown、CSV、JSON、HTML、DOCX、XLSX、PPTX。TXT 等文本格式支持 UTF-8、UTF-8 BOM 和 GB18030；JSON 校验后转为可读文本。Office 和 PDF 复用现有 Markdown 转换器中的 Docling 后端，HTML 使用已有 HTML 转换器。安装 `documents` 可选依赖后即可使用；PDF 的布局与 OCR 模型按 Docling 默认流程加载，首次使用可能需要下载模型。
 
 在项目 Python 环境安装：
 
@@ -38,7 +38,7 @@ cd D:\github\Reqflow
 
 当前运行环境已安装文档解析依赖。默认单文件上限沿用服务端上传限制（50 MB），解析正文上限为 200 万字符；超限明确失败，不静默截断。Office 解压内容另有限额。文件名仅用于展示，实际文件路径由服务端生成。
 
-扫描 PDF 和图片 OCR 尚未接入；只有图片而没有文字层的文件需要先 OCR。旧 `.doc/.xls/.ppt` 请先另存为 `.docx/.xlsx/.pptx`。XLSX 作为资料提取文本，不在服务端执行宏或重新计算公式。
+PDF 的 OCR 能力沿用 Docling 默认管线；独立图片上传尚未接入。旧 `.doc/.xls/.ppt` 请先另存为 `.docx/.xlsx/.pptx`。XLSX 作为资料提取文本，不在服务端执行宏或重新计算公式。
 
 ## 复用的原生能力
 
@@ -82,7 +82,7 @@ SQLite 是元数据、提取文本、Wiki 页面及历史的真源；`content` �
 
 | 项目 | 借鉴或接入内容 | 使用方式与许可 |
 | --- | --- | --- |
-| [Microsoft MarkItDown](https://github.com/microsoft/markitdown) | 多格式文件转为供模型读取的 Markdown | 直接依赖，MIT |
+| [Docling](https://github.com/docling-project/docling) | PDF、Office 转为供模型读取的 Markdown | 复用现有格式转换器，MIT |
 | [dnd-kit](https://github.com/clauderic/dnd-kit) | 看板拖动及键盘交互 | React 依赖，MIT |
 | [TanStack Table](https://github.com/TanStack/table) | 共用任务数据的可排序表格 | React 依赖，MIT |
 | [FullCalendar](https://github.com/fullcalendar/fullcalendar) | 中文月/周视图、任务日期拖动和调整 | Standard 插件依赖，MIT；没有使用付费 Scheduler |

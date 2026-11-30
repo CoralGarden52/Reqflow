@@ -52,7 +52,7 @@ ReqFlow group workspaces include board, table, timeline, and calendar views, das
 
 ### Documents and LLM Wiki
 
-Upload TXT, Markdown, CSV, and JSON files, or install the optional document dependencies to parse formats such as PDF, Word, Excel, and PowerPoint. Scanned files or documents without a text layer require OCR first.
+Upload TXT, Markdown, CSV, and JSON files, or install the optional Docling dependencies to parse PDF, Word, Excel, and PowerPoint documents. The first PDF conversion may download layout and OCR models.
 
 The Wiki incrementally organizes concrete facts from source materials and project memory. It updates existing notes first and creates new pages only when useful. Its purpose is to preserve knowledge, rather than perform approval reviews or turn missing information into abstract reports.
 
@@ -157,6 +157,7 @@ The following detailed guides are currently in Chinese:
 - [Project directories and Wiki](docs/PROJECT_WORKSPACE_AND_WIKI.zh-CN.md)
 - [Native context and project memory](docs/PROJECT_NATIVE_CONTEXT.zh-CN.md)
 - [Cross-project communication and durability](docs/PROJECT_COMMUNICATION_AND_DURABILITY.zh-CN.md)
+- [Single-host workers and performance measurements](docs/SINGLE_HOST_WORKERS_PERFORMANCE.zh-CN.md)
 - [Sandbox design](docs/SANDBOX_DESIGN.zh-CN.md)
 - [Product and technical design](docs/REQFLOW_PRD_AND_TECHNICAL_DESIGN.zh-CN.md)
 

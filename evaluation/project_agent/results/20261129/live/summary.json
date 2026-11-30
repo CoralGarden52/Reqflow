@@ -1,0 +1,84 @@
+{
+  "git_head": "04330f885ce2abf1a95e8209efe120075e697739",
+  "working_tree_diff_sha256": "9b2c59abb9491167532393ccf2669fa6fb29ece92b87821bfff54ffe174b4fc4",
+  "dataset_sha256": "26b1a6602ef491c5bb856b1ec80191d91b98640a2bf0f5f535f367c153ada6ac",
+  "runner_sha256": "1a69ab04806db7577728babb63fca553393e6905cec0b72938ee39f2f240e49b",
+  "python": "3.13.9",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "started_at": "2026-11-29T12:30:26.808464+00:00",
+  "model": "deepseek-v4-flash",
+  "provider": "deepseek",
+  "max_output_tokens": 4096,
+  "systems": [
+    "single",
+    "multi"
+  ],
+  "concurrency": 2,
+  "role_timeout_s": 180,
+  "scope": "native governance/store/service; lexical contracts; no external channel or browser",
+  "results": {
+    "multi": {
+      "total": 12,
+      "succeeded": 9,
+      "contract_success_rate": 0.75,
+      "workflow_completed": 10,
+      "fact_hits": 12,
+      "fact_total": 17,
+      "fact_coverage": 0.7058823529411765,
+      "mean_duration_s": 32.96213200005392,
+      "p50_duration_s": 33.026549050118774,
+      "p95_duration_s": 78.70158149953932,
+      "mean_proposal_items": 1,
+      "successful_role_calls": 44,
+      "failed_role_calls": 4,
+      "failed_cases": [
+        {
+          "id": "p01",
+          "checks": [
+            "item_count",
+            "fact:csv_export",
+            "fact:admin_only",
+            "fact:statistics_api",
+            "workflow_completed",
+            "required_roles_completed",
+            "approval_not_required_or_run_failed"
+          ]
+        },
+        {
+          "id": "p04",
+          "checks": [
+            "item_count",
+            "kind_boundary"
+          ]
+        },
+        {
+          "id": "p08",
+          "checks": [
+            "item_count",
+            "fact:invoice_feature",
+            "fact:tax_api",
+            "workflow_completed",
+            "required_roles_completed",
+            "approval_not_required_or_run_failed"
+          ]
+        }
+      ]
+    },
+    "single": {
+      "total": 12,
+      "succeeded": 12,
+      "contract_success_rate": 1.0,
+      "workflow_completed": 12,
+      "fact_hits": 17,
+      "fact_total": 17,
+      "fact_coverage": 1.0,
+      "mean_duration_s": 19.28683443328676,
+      "p50_duration_s": 17.161236949730664,
+      "p95_duration_s": 51.544539999216795,
+      "mean_proposal_items": 1.0833333333333333,
+      "successful_role_calls": 12,
+      "failed_role_calls": 1,
+      "failed_cases": []
+    }
+  }
+}

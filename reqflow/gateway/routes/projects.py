@@ -1,4 +1,5 @@
 """Account-scoped project collaboration APIs; project roles gate every read/write."""
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -43,7 +44,7 @@ def account(request: Request):
 @router.get("")
 async def list_projects(request: Request, svc: ProjectDependency,
                         channel: str = Query("reqflow", pattern="^(reqflow|feishu|archived)$")):
-    return {"projects": svc.store.list_projects(account(request), channel)}
+    return {"projects": await asyncio.to_thread(svc.store.list_projects, account(request), channel)}
 
 
 @router.post("", status_code=201)
@@ -71,7 +72,7 @@ async def join_group(body: GroupJoin, request: Request, svc: ProjectDependency):
 
 @router.get("/{project_id}")
 async def project_detail(project_id: str, request: Request, svc: ProjectDependency):
-    return svc.store.detail(project_id, account(request))
+    return await asyncio.to_thread(svc.store.detail, project_id, account(request))
 
 
 @router.patch("/{project_id}")

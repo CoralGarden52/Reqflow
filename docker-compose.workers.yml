@@ -1,0 +1,34 @@
+# Optional single-host infrastructure. Application processes use the same host paths.
+services:
+  redis:
+    image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+    ports:
+      - "127.0.0.1:56380:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - reqflow-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  rabbitmq:
+    image: rabbitmq:4-management-alpine@sha256:675e71f68c51d4b6c6f43272a0eb102202af3d80d0e8feb0589cdbe1a13178b9
+    environment:
+      RABBITMQ_DEFAULT_USER: reqflow
+      RABBITMQ_DEFAULT_PASS: ${REQFLOW_RABBITMQ_PASSWORD:-reqflow-local}
+    ports:
+      - "127.0.0.1:5673:5672"
+      - "127.0.0.1:15673:15672"
+    volumes:
+      - reqflow-rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+volumes:
+  reqflow-redis:
+  reqflow-rabbitmq:

@@ -105,6 +105,17 @@ class FeishuChannel(Channel):
     def is_connected(self) -> bool:
         return bool(self._connected and self._ws_client and self._ws_client._conn is not None)
 
+    @property
+    def can_send(self) -> bool:
+        return self._client is not None
+
+    async def prepare_sender(self):
+        """Initialize outbound HTTP only; notification workers must not receive events."""
+        if not self.app_id or not self.app_secret:
+            raise RuntimeError("Feishu sender credentials are not configured")
+        await asyncio.to_thread(_ensure_lark_sdk)
+        self._client = (lark.Client.builder().app_id(self.app_id).app_secret(self.app_secret).timeout(10).build())
+
     async def connect(self) -> bool:
         """Establish the WebSocket connection to Feishu Open Platform."""
         if not self.app_id or not self.app_secret:
@@ -112,15 +123,7 @@ class FeishuChannel(Channel):
             return False
 
         try:
-            await asyncio.to_thread(_ensure_lark_sdk)
-
-            self._client = (
-                lark.Client.builder()
-                .app_id(self.app_id)
-                .app_secret(self.app_secret)
-                .timeout(10)
-                .build()
-            )
+            await self.prepare_sender()
             self.bot_open_id = await self._resolve_bot_identity()
             if not self.bot_open_id:
                 logger.error("Feishu: bot identity unavailable; refusing unsafe mention detection")
@@ -221,6 +224,7 @@ class FeishuChannel(Channel):
         if self._ws_thread:
             await asyncio.to_thread(self._ws_thread.join, 5)
         self._main_loop = None
+        self._client = None
         logger.info("Feishu: Disconnected")
 
     async def send(self, channel_id: str, content: str, **kwargs) -> bool:  # noqa: ARG002

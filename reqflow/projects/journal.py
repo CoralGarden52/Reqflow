@@ -116,7 +116,7 @@ class JournalStore:
         return db.execute("SELECT outbox_id FROM project_outbox WHERE idempotency_key=?", (key,)).fetchone()[0]
 
     def events(self, project_id, account_id, after=0, limit=100, latest=False):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             order = "DESC" if latest else "ASC"
             rows = [dict(r) for r in db.execute(f"""SELECT * FROM project_events WHERE project_id=? AND seq>?
@@ -128,30 +128,39 @@ class JournalStore:
             return {"events": rows, "has_more": more, "next_cursor": rows[-1]["seq"] if rows else after}
 
     def outbox(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             return [dict(r) for r in db.execute("""SELECT outbox_id,run_id,channel,status,attempts,
                 next_attempt_at,last_error,created_at,sent_at FROM project_outbox
                 WHERE project_id=? ORDER BY created_at DESC LIMIT 100""", (project_id,))]
 
-    def claim_delivery(self, now=None):
+    def _expire_deliveries(self, db, now):
+        expired = db.execute("""UPDATE project_outbox SET status='dead',lease_token=NULL,lease_until=NULL,
+            last_error=coalesce(last_error,'Delivery acknowledgement was not received')
+            WHERE attempts>=? AND ((status='sending' AND lease_until<=?)
+            OR (status='queued' AND next_attempt_at<=?)) RETURNING *""", (MAX_ATTEMPTS, now, now)).fetchall()
+        for row in expired:
+            if row["run_id"] and row["channel"] in ("feishu", "reqflow"):
+                db.execute("UPDATE runs SET delivery_status='failed',delivery_error=? WHERE run_id=?",
+                           (row["last_error"], row["run_id"]))
+            self._event(db, row["project_id"], "delivery_dead", f"delivery:{row['outbox_id']}:{row['attempts']}:dead",
+                        {"outbox_id": row["outbox_id"], "error": row["last_error"]}, row["run_id"])
+
+    def claim_delivery(self, now=None, *, exclude_projects=(), outbox_id=None):
         now = time.time() if now is None else now
         with self.connection() as db:
-            # A process may die on its final attempt. Expired leases cannot stay stuck forever.
-            expired = db.execute("""UPDATE project_outbox SET status='dead',lease_token=NULL,lease_until=NULL,
-                last_error=coalesce(last_error,'Delivery acknowledgement was not received')
-                WHERE attempts>=? AND ((status='sending' AND lease_until<=?)
-                OR (status='queued' AND next_attempt_at<=?)) RETURNING *""", (MAX_ATTEMPTS, now, now)).fetchall()
-            for row in expired:
-                if row["run_id"] and row["channel"] in ("feishu", "reqflow"):
-                    db.execute("UPDATE runs SET delivery_status='failed',delivery_error=? WHERE run_id=?",
-                               (row["last_error"], row["run_id"]))
-                self._event(db, row["project_id"], "delivery_dead", f"delivery:{row['outbox_id']}:{row['attempts']}:dead",
-                            {"outbox_id": row["outbox_id"], "error": row["last_error"]}, row["run_id"])
+            self._expire_deliveries(db, now)
+            filters, params = "", [MAX_ATTEMPTS, now, now]
+            if exclude_projects:
+                filters += " AND project_id NOT IN (" + ",".join("?" for _ in exclude_projects) + ")"
+                params.extend(exclude_projects)
+            if outbox_id is not None:
+                filters += " AND outbox_id=?"
+                params.append(outbox_id)
             row = db.execute("""SELECT * FROM project_outbox WHERE attempts<? AND
                 ((status IN ('pending','queued') AND next_attempt_at<=?)
-                 OR (status='sending' AND lease_until<=?)) ORDER BY created_at LIMIT 1""",
-                             (MAX_ATTEMPTS, now, now)).fetchone()
+                 OR (status='sending' AND lease_until<=?))""" + filters + " ORDER BY created_at LIMIT 1",
+                             params).fetchone()
             if row is None:
                 return None
             token = uuid4().hex

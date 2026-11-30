@@ -52,7 +52,7 @@ class CollaborationStore:
         return dict(row)
 
     def work_items(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self._collaborator(db, project_id, account_id)
             return [dict(row) for row in db.execute(
                 "SELECT * FROM project_work_items WHERE project_id=? ORDER BY created_at,item_id", (project_id,))]
@@ -94,7 +94,7 @@ class CollaborationStore:
             return {"deleted": True}
 
     def notes(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self._collaborator(db, project_id, account_id)
             return [dict(row) for row in db.execute(
                 "SELECT * FROM project_notes WHERE project_id=? ORDER BY pinned DESC,updated_at DESC", (project_id,))]
@@ -135,7 +135,7 @@ class CollaborationStore:
     def collaboration_dashboard(self, project_id, account_id):
         today = datetime.now(timezone.utc).date()
         since = datetime.combine(today - timedelta(days=29), datetime.min.time(), timezone.utc).timestamp()
-        with self.connection() as db:
+        with self.read_connection() as db:
             self._collaborator(db, project_id, account_id)
             counts = {row["status"]: row["n"] for row in db.execute(
                 "SELECT status,count(*) n FROM project_work_items WHERE project_id=? GROUP BY status", (project_id,))}
@@ -190,7 +190,7 @@ class CollaborationStore:
             return {"imported": count}
 
     def templates(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self._collaborator(db, project_id, account_id)
             builtins = [{"template_id": "builtin:" + key, "name": value["name"], "task_count": len(value["tasks"]), "builtin": True}
                         for key, value in BUILTIN_TEMPLATES.items()]

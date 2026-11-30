@@ -11,6 +11,7 @@ class ProjectUpdates:
     def __init__(self):
         self._listeners = {}
         self._lock = threading.Lock()
+        self.forward = None
 
     @contextmanager
     def listen(self):
@@ -23,7 +24,7 @@ class ProjectUpdates:
             with self._lock:
                 self._listeners.pop(event, None)
 
-    def publish(self):
+    def publish(self, *, remote=False):
         with self._lock:
             listeners = list(self._listeners.items())
         for event, loop in listeners:
@@ -33,6 +34,8 @@ class ProjectUpdates:
                 # A subscriber's loop can close between a commit and its cleanup.
                 with self._lock:
                     self._listeners.pop(event, None)
+        if not remote and self.forward is not None:
+            self.forward()
 
 
 async def project_update_stream(request, store, project_id, account_id, after="", heartbeat=15):
@@ -43,7 +46,7 @@ async def project_update_stream(request, store, project_id, account_id, after=""
         while not await request.is_disconnected():
             changed.clear()
             try:
-                cursor = store.update_cursor(project_id, account_id)
+                cursor = await asyncio.to_thread(store.update_cursor, project_id, account_id)
             except ProjectError:
                 yield 'event: access_revoked\ndata: {}\n\n'
                 return

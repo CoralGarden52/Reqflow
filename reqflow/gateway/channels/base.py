@@ -83,6 +83,11 @@ class Channel(ABC):
         """Whether this channel currently has an active connection."""
         return self._connected
 
+    @property
+    def can_send(self) -> bool:
+        """Whether outbound delivery is ready, independently of event reception."""
+        return self.is_connected
+
     @abstractmethod
     async def connect(self) -> bool:
         """Establish the connection to the external messaging platform.

@@ -61,7 +61,7 @@ class LibraryStore:
         return self.path.parent / "libraries" / project_id
 
     def library_access(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             return self._collaborator(db, project_id, account_id)
 
     def register_document(self, project_id, account_id, name, staged, digest, size):
@@ -94,13 +94,13 @@ class LibraryStore:
         return dict(row)
 
     def documents(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self._collaborator(db, project_id, account_id)
             ids = [r[0] for r in db.execute("SELECT document_id FROM project_documents WHERE project_id=? ORDER BY created_at DESC", (project_id,))]
             return [self._document(db, project_id, document_id) for document_id in ids]
 
     def document_file(self, project_id, account_id, document_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self._collaborator(db, project_id, account_id)
             row = self._document(db, project_id, document_id)
             return row, self.document_path(row)
@@ -141,9 +141,10 @@ class LibraryStore:
         (root / "content" / "sources" / (document_id + ".md")).unlink(missing_ok=True)
         return {"deleted": True}
 
-    def claim_document(self):
+    def claim_document(self, document_id=None):
         with self.connection() as db:
-            row = db.execute("SELECT * FROM project_documents WHERE status='pending' ORDER BY created_at LIMIT 1").fetchone()
+            row = db.execute("""SELECT * FROM project_documents WHERE status='pending'
+                AND (? IS NULL OR document_id=?) ORDER BY created_at LIMIT 1""", (document_id, document_id)).fetchone()
             if row is None:
                 return None
             db.execute("UPDATE project_documents SET status='processing',updated_at=? WHERE document_id=?", (time.time(), row["document_id"]))
@@ -203,7 +204,7 @@ class LibraryStore:
         return sources
 
     def knowledge_snapshot(self, project_id, manifest):
-        with self.connection() as db:
+        with self.read_connection() as db:
             sources = self._knowledge_sources(db, project_id)
             current = [{k: v for k, v in source.items() if k != "content"} for source in sources]
             if current != manifest:
@@ -212,7 +213,7 @@ class LibraryStore:
 
     def _export_library(self, project_id):
         from .wiki_vault import export_vault
-        with self.connection() as db:
+        with self.read_connection() as db:
             return export_vault(self, project_id, db)
 
 

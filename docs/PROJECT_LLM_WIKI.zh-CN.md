@@ -108,6 +108,6 @@ Wiki 是事实记忆笔记，不是审核报告。只记录来源明确表达的
 - [nashsu/llm_wiki](https://github.com/nashsu/llm_wiki)：借鉴 Raw/Wiki/Schema、两阶段摄入、Ingest/Query/Lint、图检索及待确认事项的设计。该项目为 GPLv3，本轮没有复制其实现代码。
 - [React Flow](https://github.com/xyflow/xyflow)：直接依赖其 React 图交互组件。
 - [D3 force](https://github.com/d3/d3-force)：直接依赖其力布局，在数据变化时计算位置，不持续运行动画循环。
-- [Microsoft MarkItDown](https://github.com/microsoft/markitdown)：沿用已经接入的 PDF、Office 等格式解析。
+- [Docling](https://github.com/docling-project/docling)：复用已有 PDF、Office 格式转换器，与 SDK 知识库共用解析后端。
 
-没有接入该参考应用的 Tauri 桌面壳、网页抓取、目录监听、OCR、多模态或向量检索。本文所述能力对应 ReqFlow 当前实现。
+没有接入该参考应用的 Tauri 桌面壳、网页抓取、目录监听、独立图片 OCR、多模态或向量检索；PDF 解析沿用 Docling 自身的 OCR 管线。本文所述能力对应 ReqFlow 当前实现。

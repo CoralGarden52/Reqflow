@@ -6,6 +6,7 @@ import pytest
 from requests.exceptions import ConnectionError, Timeout
 
 from reqflow.gateway.channels import feishu
+from reqflow.gateway.services.channel_manager import ChannelManager
 
 
 @pytest.mark.asyncio
@@ -80,3 +81,28 @@ async def test_identity_lookup_does_not_retry_api_rejections_or_invalid_response
         assert await channel._resolve_bot_identity() == ""
     lookup.assert_called_once_with()
     sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_notification_sender_uses_http_without_receiving_events(monkeypatch):
+    builder = MagicMock()
+    builder.app_id.return_value = builder
+    builder.app_secret.return_value = builder
+    builder.timeout.return_value = builder
+    sdk = SimpleNamespace(Client=SimpleNamespace(builder=lambda: builder), ws=SimpleNamespace(Client=Mock()))
+    monkeypatch.setattr(feishu, "lark", sdk)
+    monkeypatch.setattr(feishu, "_ensure_lark_sdk", lambda: None)
+    channel = feishu.FeishuChannel(app_id="cli_test", app_secret="test-secret")
+    send = Mock(return_value=True)
+    monkeypatch.setattr(channel, "_send_sync", send)
+    manager = ChannelManager()
+    manager.register(channel)
+
+    assert not await manager.send("feishu", "test-chat", "hello")
+    await channel.prepare_sender()
+    assert not manager.get_status()["feishu"]["connected"]
+    assert await manager.send("feishu", "test-chat", "hello")
+    send.assert_called_once_with("test-chat", "hello", None)
+    sdk.ws.Client.assert_not_called()
+    await channel.disconnect()
+    assert not await manager.send("feishu", "test-chat", "hello")

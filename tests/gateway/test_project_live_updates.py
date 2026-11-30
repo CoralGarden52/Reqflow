@@ -1,6 +1,7 @@
 """Live project invalidations follow durable commits and preserve access control."""
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -80,15 +81,24 @@ async def test_feishu_commit_cannot_push_native_group_content(project):
 
 
 @pytest.mark.asyncio
-async def test_resume_and_heartbeat_recover_external_writes_without_replaying_old_cursor(project):
+async def test_resume_and_heartbeat_recover_external_writes_without_replaying_old_cursor(project, monkeypatch):
     store, pid = project
     cursor = store.update_cursor(pid, "owner")
     stream = project_update_stream(Connected(), store, pid, "owner",
                                    after=f"{cursor['event_seq']}:{cursor['chat_seq']}", heartbeat=.02)
     await anext(stream)
     peer = ProjectStore(store.path)
+    checked = threading.Event()
+    read_cursor = store.update_cursor
+
+    def observed_cursor(*args):
+        result = read_cursor(*args)
+        checked.set()
+        return result
+
+    monkeypatch.setattr(store, "update_cursor", observed_cursor)
     waiting = asyncio.create_task(anext(stream))
-    await asyncio.sleep(0)
+    assert await asyncio.to_thread(checked.wait, 1)
     peer.post_chat(pid, "owner", "另一个进程写入", "external")
     assert (await asyncio.wait_for(waiting, 1)).startswith(": keepalive")
     assert "project.updated" in await asyncio.wait_for(anext(stream), 1)

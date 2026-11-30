@@ -1,0 +1,22 @@
+{
+  "phase": "after-activity",
+  "python": "3.13.9",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "scope": "Isolated application microbenchmark; simulated parser and channel, no model calls",
+  "source_revision": "04330f885ce2abf1a95e8209efe120075e697739",
+  "http_p95_ms": 394.8515998199582,
+  "sqlite_begin_p95_ms": 2.064899541437626,
+  "http_requests": 120,
+  "sqlite_transactions": 128,
+  "dataset": "activity",
+  "cache_hits": 112,
+  "cache_misses": 8,
+  "wiki_queue_p95_ms": 0.14120060950517654,
+  "queue_samples": 8,
+  "simulated_document_ms": 120,
+  "notification_p95_ms": 343.9146000891924,
+  "completed_per_minute": 4025.233744047063,
+  "notifications": 24,
+  "simulated_send_ms": 25,
+  "delivery_elapsed_seconds": 0.35774319991469383
+}

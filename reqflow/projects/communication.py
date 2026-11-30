@@ -101,7 +101,7 @@ class CommunicationStore:
             return {"status": "revoked", "connection_id": connection_id}
 
     def connections(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             return [dict(r) for r in db.execute("""SELECT c.*,
                 CASE WHEN c.project_a=? THEN b.name ELSE a.name END AS other_name,
@@ -173,7 +173,7 @@ class CommunicationStore:
                  "received_at": r["received_at"], "snapshot": json.loads(r["snapshot"])} for r in rows]
 
     def progress(self, project_id, account_id, after=0):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             rows = self._received_progress(db, project_id, after)
             return {"own": self._progress_snapshot(db, project_id, "current"), "received": rows,
@@ -196,7 +196,7 @@ class CommunicationStore:
                  "received_at": r["received_at"], "snapshot": json.loads(r["snapshot"])} for r in rows]
 
     def peer_project_ids(self):
-        with self.connection() as db:
+        with self.read_connection() as db:
             return [r[0] for r in db.execute("""SELECT project_a FROM project_connections WHERE status='active'
                 UNION SELECT project_b FROM project_connections WHERE status='active'""")]
 

@@ -92,7 +92,7 @@ class ChannelManager:
 
         Returns:
             True if the message was sent successfully, False otherwise
-            (unknown channel type, channel not registered, or not connected).
+            (unknown channel type, channel not registered, or sender not ready).
         """
         # Accept string channel types for convenience (e.g. from API requests)
         if isinstance(channel_type, str):
@@ -107,8 +107,8 @@ class ChannelManager:
             logger.warning(f"Channel not registered: {channel_type.value}")
             return False
 
-        if not channel.is_connected:
-            logger.warning(f"Channel not connected: {channel_type.value}")
+        if not channel.can_send:
+            logger.warning(f"Channel sender not ready: {channel_type.value}")
             return False
 
         return await channel.send(channel_id, content, **kwargs)

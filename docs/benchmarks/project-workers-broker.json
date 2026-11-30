@@ -1,0 +1,22 @@
+{
+  "scope": "Real RabbitMQ, Redis and five OS worker processes; simulated model=40ms/channel=25ms",
+  "workers": {
+    "dispatcher": 9804,
+    "documents": 39348,
+    "wiki": 35000,
+    "governance": 33120,
+    "notifications": 64852
+  },
+  "successful_runs": 8,
+  "parsed_documents": 4,
+  "wiki_jobs": 12,
+  "sent_notifications": 32,
+  "elapsed_seconds": 5.603758200071752,
+  "worker_queue_p95_ms": 3879.673719406128,
+  "notification_end_to_end_p95_ms": 4557.751655578613,
+  "completed_jobs_per_minute": 599.5976057562543,
+  "crash_recovery_seconds": 6.797710699960589,
+  "recovered_run_count": 1,
+  "recovery_job_attempts": 2,
+  "recovery_reply_count": 1
+}

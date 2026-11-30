@@ -4,7 +4,7 @@ import json
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,6 +17,8 @@ from .collaboration import CollaborationStore
 from .communication import SCHEMA as COMMUNICATION_SCHEMA
 from .communication import CommunicationStore
 from .groups import GroupStore
+from .jobs import CURRENT_LEASE
+from .jobs import SCHEMA as WORKER_SCHEMA
 from .journal import SCHEMA as JOURNAL_SCHEMA
 from .journal import JournalStore
 from .library import SCHEMA as LIBRARY_SCHEMA
@@ -38,6 +40,9 @@ def encode(value) -> str:
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS project_runtime_meta (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), namespace TEXT NOT NULL, revision INTEGER NOT NULL);
+INSERT OR IGNORE INTO project_runtime_meta VALUES(1,lower(hex(randomblob(16))),0);
 CREATE TABLE IF NOT EXISTS projects (
  project_id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
  state_version INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL);
@@ -106,12 +111,15 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
         self.library_lock = threading.Lock()
         self.updates = ProjectUpdates()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path, timeout=15)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
         with self.connection() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version > 7:
                 raise RuntimeError("Project database was created by a newer ReqFlow version")
             db.executescript(SCHEMA)
             db.executescript(JOURNAL_SCHEMA)
+            db.executescript(WORKER_SCHEMA)
             db.executescript(COMMUNICATION_SCHEMA)
             db.executescript(COLLABORATION_SCHEMA)
             db.executescript(LIBRARY_SCHEMA)
@@ -134,15 +142,30 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
                         self._queue_wiki(db, project["project_id"], "knowledge_upgrade")
 
     @contextmanager
-    def connection(self):
+    def connection(self, *, readonly=False):
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:
-            db.execute("BEGIN IMMEDIATE")
+            if readonly:
+                db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
+            lease = CURRENT_LEASE.get()
+            if lease is not None and not readonly:
+                if lease[0].startswith("resource:"):
+                    active = db.execute("SELECT 1 FROM project_worker_locks WHERE resource=? AND owner=? AND lease_until>?",
+                                        (lease[0].removeprefix("resource:"), lease[1], time.time())).fetchone()
+                else:
+                    active = db.execute("""SELECT 1 FROM project_worker_jobs WHERE job_id=? AND owner=?
+                        AND status='running' AND lease_until>?""", (*lease, time.time())).fetchone()
+                if active is None:
+                    raise ProjectError("Worker lease expired; stale write refused", 409)
             yield db
+            changed = bool(db.total_changes)
+            if changed:
+                db.execute("UPDATE project_runtime_meta SET revision=revision+1 WHERE singleton=1")
             db.commit()
-            if db.total_changes:
+            if changed:
                 self.updates.publish()
         except sqlite3.IntegrityError as e:
             db.rollback()
@@ -152,6 +175,14 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
             raise
         finally:
             db.close()
+
+    def read_connection(self):
+        return self.connection(readonly=True)
+
+    def cache_stamp(self):
+        with self.read_connection() as db:
+            row = db.execute("SELECT namespace,revision FROM project_runtime_meta WHERE singleton=1").fetchone()
+            return row["namespace"], row["revision"]
 
     @staticmethod
     def require_member(db, project_id, account_id, manage=False):
@@ -178,7 +209,7 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
         return self.detail(project_id, account_id)
 
     def list_projects(self, account_id, channel=None):
-        with self.connection() as db:
+        with self.read_connection() as db:
             return [dict(r) for r in db.execute("""SELECT p.*,m.role,
                 (SELECT count(*) FROM inbox i WHERE i.project_id=p.project_id) AS message_count,
                 (SELECT count(*) FROM change_sets c WHERE c.project_id=p.project_id AND c.status='pending_review') AS pending_count
@@ -186,7 +217,7 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
                 WHERE m.account_id=? AND m.active=1 AND (? IS NULL OR p.channel=?) ORDER BY p.created_at DESC""", (account_id, channel, channel))]
 
     def detail(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             member = self.require_member(db, project_id, account_id)
             project = dict(db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone())
             project["role"] = member["role"]
@@ -231,7 +262,7 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
                        (member_id, project_id, tenant_key, external_user_id))
 
     def find_feishu_project(self, tenant_key, channel_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             row = db.execute("SELECT * FROM bindings WHERE tenant_key=? AND channel_id=? AND active=1 AND channel='feishu'",
                              (tenant_key, channel_id)).fetchone()
             return dict(row) if row else None
@@ -286,7 +317,7 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
             return self._insert_run(db, project_id, f"web:{key}", member["member_id"], request, cutoff)
 
     def inbox(self, project_id, account_id, after=0, limit=100, search="", unmapped=False):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             clauses = ["i.project_id=?", "i.seq>?", "(i.content LIKE ? OR i.message_id=? OR i.sender_id=?)"]
             params = [project_id, after, f"%{search}%", search, search]
@@ -300,7 +331,7 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
             return {"messages": rows, "has_more": has_more, "next_cursor": rows[-1]["seq"] if rows else after}
 
     def state(self, project_id, account_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             return self._state(db, project_id)
 
@@ -318,7 +349,7 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
     def collection(self, project_id, account_id, table):
         if table not in ("runs", "change_sets", "history"):
             raise ValueError("Unknown collection")
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             fields = ("run_id,project_id,status,error,result,created_at,finished_at,attempt,request,delivery_status,delivery_error"
                       if table == "runs" else "*")
@@ -329,7 +360,7 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
             return rows
 
     def get_run(self, project_id, account_id, run_id):
-        with self.connection() as db:
+        with self.read_connection() as db:
             self.require_member(db, project_id, account_id)
             row = db.execute("SELECT * FROM runs WHERE project_id=? AND run_id=?", (project_id, run_id)).fetchone()
             if not row:
