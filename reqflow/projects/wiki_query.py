@@ -1,4 +1,5 @@
 """Graph-expanded retrieval and cited answers without creating governance proposals."""
+import asyncio
 import json
 import re
 import shutil
@@ -11,6 +12,7 @@ from .library import atomic_text, tool_text
 from .library_tools import ProjectLibraryTools
 from .wiki_agent import run_knowledge_agent, validate_evidence
 from .wiki_graph import wikilinks
+from .wiki_retrieval import ranked_sources, wiki_embeddings
 from .wiki_vault import page_path
 
 
@@ -21,12 +23,16 @@ def terms(text):
     return result
 
 
-def retrieve_sources(query, budget=90000):
+def retrieve_sources(query, budget=90000, ranked_refs=None):
     tokens = terms(query["question"])
     scored = sorted(query["sources"], key=lambda source: -sum(
         (5 if token in source["title"].lower() else 0) + source["content"].lower().count(token) for token in tokens))
     knowledge = [s for s in scored if s["ref"].startswith("wiki:")]
-    seeds = (knowledge if knowledge and not query["sources_only"] else scored)[:6]
+    if ranked_refs is None:
+        seeds = (knowledge if knowledge and not query["sources_only"] else scored)[:6]
+    else:
+        authorized = {s["ref"]: s for s in query["sources"]}
+        seeds = [authorized[ref] for ref in dict.fromkeys(ranked_refs) if ref in authorized]
     keys = set()
     for source in seeds:
         keys.update(wikilinks(source["content"]))
@@ -42,7 +48,7 @@ def retrieve_sources(query, budget=90000):
     paths = {page_path(p) for p in query["pages"] if p["page_id"] in page_ids}
     expanded = [s for s in scored if s["ref"] in refs or s["path"] in paths]
     selected, seen, used = [], set(), 0
-    for source in seeds + expanded + scored:
+    for source in seeds + expanded + (scored if ranked_refs is None else []):
         if source["ref"] in seen:
             continue
         size = len(source["content"])
@@ -56,16 +62,19 @@ def retrieve_sources(query, budget=90000):
 
 
 class WikiQueryRunner:
-    def __init__(self, store, model_factory=configured_model, timeout=150):
+    def __init__(self, store, model_factory=configured_model, timeout=150, embedding_factory=wiki_embeddings):
         self.store, self.model_factory, self.timeout = store, model_factory, timeout
+        self.embedding_factory = embedding_factory
 
     async def answer(self, query):
         root = Path(tempfile.mkdtemp(prefix="reqflow-wiki-query-"))
         try:
-            selected = retrieve_sources(query)
+            embeddings = self.embedding_factory(self.store.library_root(query["project_id"]) / ".retrieval" / "embeddings.sqlite3")
+            refs, trace = await asyncio.to_thread(ranked_sources, query, embeddings) if embeddings else (None, None)
+            selected = retrieve_sources(query, ranked_refs=refs)
             for source in selected:
                 atomic_text(root / source["path"], tool_text(f"# {source['title']}\n\n来源：{source['ref']}\n\n{source['content']}"))
-            atomic_text(root / "index.md", "# 项目知识索引\n\n" + json.dumps({"sources": [
+            atomic_text(root / "index.md", "# 项目知识索引\n\n" + json.dumps({"retrieval": trace, "sources": [
                 {key: value for key, value in source.items() if key != "content"} for source in selected]}, ensure_ascii=False, indent=2))
             tools = ProjectLibraryTools(root)
             result = await run_knowledge_agent(query["project_id"], root, tools, self.model_factory, WikiAnswer,

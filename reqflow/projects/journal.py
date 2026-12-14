@@ -48,9 +48,10 @@ class JournalStore:
                 self.require_channel(db, project_id, row["channel"])
             if row["status"] != "dead":
                 raise ProjectError("只有重试耗尽的投递支持手动重试。", 409)
-            if row["run_id"] and row["idempotency_key"].startswith(f"run:{row['run_id']}:failed:"):
+            if row["run_id"] and any(row["idempotency_key"].startswith(f"run:{row['run_id']}:{status}:")
+                                     for status in ("failed", "partial")):
                 run = db.execute("SELECT status,attempt FROM runs WHERE run_id=?", (row["run_id"],)).fetchone()
-                if run["status"] != "failed" or row["idempotency_key"] != f"run:{row['run_id']}:failed:{run['attempt']}":
+                if run["status"] not in ("failed", "partial") or row["idempotency_key"] != f"run:{row['run_id']}:{run['status']}:{run['attempt']}":
                     raise ProjectError("此失败通知对应的分析已经重试，请查看最新运行结果。", 409)
             if row["connection_id"] and not db.execute("SELECT 1 FROM project_connections WHERE connection_id=? AND status='active'", (row["connection_id"],)).fetchone():
                 raise ProjectError("连接已撤销，不能继续共享。", 409)
@@ -65,17 +66,18 @@ class JournalStore:
         with self.connection() as db:
             self.require_member(db, project_id, account_id)
             self.require_open(db, project_id)
-            run = db.execute("SELECT * FROM runs WHERE project_id=? AND run_id=? AND status='succeeded'",
+            run = db.execute("SELECT * FROM runs WHERE project_id=? AND run_id=? AND status IN ('succeeded','partial')",
                              (project_id, run_id)).fetchone()
             if not run:
-                raise ProjectError("仅成功运行支持重发。", 409)
-            row = db.execute("SELECT * FROM project_outbox WHERE idempotency_key=?", (f"run:{run_id}:result",)).fetchone()
+                raise ProjectError("仅有分析结果的运行支持重发。", 409)
+            suffix = f"partial:{run['attempt']}" if run["status"] == "partial" else "result"
+            row = db.execute("SELECT * FROM project_outbox WHERE idempotency_key=?", (f"run:{run_id}:{suffix}",)).fetchone()
             if row is not None and row["channel"] in ("feishu", "reqflow"):
                 self.require_channel(db, project_id, row["channel"])
             if row is None:
                 result = json.loads(run["result"])
-                self._queue_run_reply(db, run, "ReqFlow 讨论整理\n\n" + result["summary"] +
-                    ("\n请在「待审批」中查看并审核提案。" if result.get("change_set_id") else ""))
+                from .presentation import render_saved_result
+                self._queue_run_reply(db, run, render_saved_result(result), suffix)
             elif row["status"] == "sending" and row["lease_until"] > time.time():
                 raise ProjectError("回复正在发送，请稍后重试。", 409)
             else:

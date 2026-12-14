@@ -1,5 +1,6 @@
 import * as api from "../api";
 import { loadPlugins } from "../data";
+import { ModalOverlay } from "../components/Dialog";
 import { getStrings, useStrings, type Strings } from "../i18n";
 import { IconClose } from "../icons";
 import { toolCopy } from "../lib/tool-copy";
@@ -88,7 +89,12 @@ async function saveMcp() {
   const body: Record<string, unknown> = { name };
   if (f.kind === "stdio") {
     body.command = f.command.trim();
-    body.args = f.args.trim() ? f.args.trim().split(/\s+/) : [];
+    const raw = f.args.trim();
+    try {
+      const args: unknown = raw.startsWith("[") ? JSON.parse(raw) : raw ? raw.split(/\s+/) : [];
+      if (!Array.isArray(args) || !args.every(value => typeof value === "string")) throw new Error("Invalid argument list");
+      body.args = args;
+    } catch { showToast(S.plugins.mcpArgsInvalid, 3000); return; }
   } else {
     body.url = f.url.trim();
   }
@@ -126,7 +132,7 @@ export function PluginsPanel() {
   const servers = (s.pluginsData.mcpServers || []).filter(match);
 
   return (
-    <div className="plugins-overlay open" onClick={() => setState({ pluginsPanelOpen: false })}>
+    <ModalOverlay className="plugins-overlay open" label={S.plugins.title} onClose={() => setState({ pluginsPanelOpen: false })}>
       <div className="plugins-modal" onClick={(e) => e.stopPropagation()}>
         <div className="plugins-head">
           <h3>{S.plugins.title}</h3>
@@ -138,7 +144,7 @@ export function PluginsPanel() {
             {s.pluginsTab === "mcp" && (
               <button className="dp-btn primary" onClick={() => setState({ mcpForm: emptyMcpForm() })}>{S.plugins.addServer}</button>
             )}
-            <button className="ib" onClick={() => setState({ pluginsPanelOpen: false })}><IconClose /></button>
+            <button className="ib" aria-label={S.common.close} onClick={() => setState({ pluginsPanelOpen: false })}><IconClose /></button>
           </div>
         </div>
         <div className="plugins-tabs">
@@ -155,7 +161,7 @@ export function PluginsPanel() {
             </button>
           ))}
           <input
-            className="plugins-search"
+            className="plugins-search" aria-label={S.plugins.searchPlaceholder}
             placeholder={S.plugins.searchPlaceholder}
             value={s.pluginsSearch}
             onChange={(e) => setState({ pluginsSearch: e.target.value })}
@@ -234,7 +240,7 @@ export function PluginsPanel() {
           )}
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 }
 
@@ -277,7 +283,7 @@ function McpFormView() {
       {f.kind === "stdio" ? (
         <>
           <input className="pf-input" placeholder={S.plugins.mcpCommandPlaceholder} value={f.command} onChange={(e) => patchMcp({ command: e.target.value })} />
-          <input className="pf-input" placeholder={S.plugins.mcpArgsPlaceholder} value={f.args} onChange={(e) => patchMcp({ args: e.target.value })} />
+          <input className="pf-input" aria-label={S.plugins.mcpArgsPlaceholder} placeholder={S.plugins.mcpArgsPlaceholder} value={f.args} onChange={(e) => patchMcp({ args: e.target.value })} />
         </>
       ) : (
         <input className="pf-input" placeholder={S.plugins.mcpUrl} value={f.url} onChange={(e) => patchMcp({ url: e.target.value })} />

@@ -52,6 +52,8 @@ ReqFlow 面向研发团队，将群聊讨论、项目资料和代码上下文整
 
 ### 文档与 LLM Wiki
 
+项目「文档」页支持 Tiptap + Yjs 实时协作、远端光标、IndexedDB 断线恢复、图片和附件内容块、`/` 插入菜单、锚点评论、建议模式、站内通知、逐人 ACL、命名版本、文档树拖动、可撤销的公开只读链接和 Markdown 导出。在线文档可作为项目知识来源，上传的 PDF、Office 等原始资料在「上传资料」中管理。Yjs 房间由单 Gateway 进程负责广播，更新和检查点保存在项目 SQLite；多进程广播需在横向扩展前补齐。详见 [文档编辑与协作设计](docs/PROJECT_DOCUMENT_EDITING_AND_COLLABORATION.zh-CN.md)。
+
 支持上传 TXT、Markdown、CSV、JSON，以及通过可选文档解析依赖 Docling 读取 PDF、Word、Excel、PowerPoint 等资料。首次解析 PDF 时可能需要下载布局与 OCR 模型。
 
 Wiki 从原始资料和项目记忆中增量整理具体事实，优先更新已有笔记，仅在有必要时创建新页面。它用于保存项目知识，不承担审批角色，也不为资料缺失自动生成抽象报告。
@@ -152,6 +154,7 @@ Gateway 在本机运行，默认数据目录为 `~/.reqflow`，具体位置以�
 - [站内群聊](docs/NATIVE_GROUP_CHAT.zh-CN.md)
 - [飞书接入与排查](docs/FEISHU_END_TO_END.zh-CN.md)
 - [LLM Wiki](docs/PROJECT_LLM_WIKI.zh-CN.md)
+- [文档编辑与协作](docs/PROJECT_DOCUMENT_EDITING_AND_COLLABORATION.zh-CN.md)
 - [项目目录与 Wiki](docs/PROJECT_WORKSPACE_AND_WIKI.zh-CN.md)
 - [原生上下文与项目记忆](docs/PROJECT_NATIVE_CONTEXT.zh-CN.md)
 - [跨项目通信与持久化](docs/PROJECT_COMMUNICATION_AND_DURABILITY.zh-CN.md)

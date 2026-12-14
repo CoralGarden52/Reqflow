@@ -127,12 +127,8 @@ class TestChineseCorrectionKey(unittest.TestCase):
             "list_directory_before_read",
         )
 
-    def test_prefiltered_chinese_rule_is_persisted(self):
-        from reqflow.agent.hooks import ExperienceCaptureHooks
-
-        result = ExperienceCaptureHooks._prefilter_feedback_classification("下次请先跑测试再提交")
-        self.assertIsNotNone(result)
-        card = ExperienceCompiler.compile_correction(result)
+    def test_classified_chinese_rule_is_compiled(self):
+        card = _card("下次请先跑测试再提交")
         self.assertIsNotNone(card)
         self.assertEqual(card.correction_key, "先跑测试再提交")
 

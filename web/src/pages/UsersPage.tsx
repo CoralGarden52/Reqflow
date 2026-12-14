@@ -19,11 +19,19 @@ export function UsersPage() {
   const S = useStrings();
   const [createOpen, setCreateOpen] = useState(false);
   const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     void loadAuthStatus().then(() => setReady(true));
   }, []);
-  useEffect(() => { if (ready && s.accountRole === "admin") void loadUsers(); }, [ready, s.accountRole]);
+  useEffect(() => {
+    let active = true;
+    if (ready && s.accountRole === "admin") void loadUsers().then(ok => {
+      if (active) { setFailed(!ok); setLoading(false); }
+    });
+    return () => { active = false; };
+  }, [ready, s.accountRole]);
 
   if (!ready) {
     return (
@@ -40,19 +48,22 @@ export function UsersPage() {
           <button className="settings-new-btn" onClick={() => setCreateOpen(true)}>{S.users.add}</button>
         </div>
         <div className="page-body">
+          {failed && <p role="alert" className="project-alert">{S.users.loadFailed} <button className="dp-btn" disabled={loading}
+            onClick={() => { setLoading(true); void loadUsers().then(ok => { setFailed(!ok); setLoading(false); }); }}>{S.login.retry}</button></p>}
           <div className="users-table-wrap">
             <table className="users-table">
               <thead>
                 <tr>
                   <th>{S.users.username}</th>
                   <th>{S.users.role}</th>
+                  <th>{S.users.jobTitle}</th>
                   <th>{S.users.created}</th>
                   <th className="num">{S.users.actions}</th>
                 </tr>
               </thead>
               <tbody>
                 {!s.users.length && (
-                  <tr><td colSpan={4} className="users-empty">{S.common.loading}</td></tr>
+                  <tr><td colSpan={5} className="users-empty">{loading ? S.common.loading : failed ? S.users.loadFailed : S.users.empty}</td></tr>
                 )}
                 {s.users.map((u) => (
                   <tr key={u.user_id} className={u.user_id === s.accountId ? "is-you" : ""}>
@@ -62,6 +73,22 @@ export function UsersPage() {
                       {u.user_id === s.accountId && <span className="users-badge you">{S.users.you}</span>}
                     </td>
                     <td><span className="users-badge">{u.is_admin ? S.users.roleAdmin : S.users.roleUser}</span></td>
+                    <td>
+                      <select
+                        className="pf-input"
+                        aria-label={S.users.jobTitleAria(u.user_id)}
+                        value={u.job_title || ""}
+                        onChange={(e) => void saveJobTitle(u.user_id, e.target.value)}
+                      >
+                        <option value="">{S.users.jobTitleUnset}</option>
+                        {S.users.jobTitlePresets.map((role) => (
+                          <option key={role.value} value={role.value}>{role.label}</option>
+                        ))}
+                        {u.job_title && !S.users.jobTitlePresets.some((role) => role.value === u.job_title) && (
+                          <option value={u.job_title}>{u.job_title}</option>
+                        )}
+                      </select>
+                    </td>
                     <td className="muted">{formatWhen(u.created_at)}</td>
                     <td className="num">
                       <button className="cron-act" onClick={() => openPasswordDialog(u.user_id)}>
@@ -90,6 +117,7 @@ function CreateUserDialog({ onClose }: { onClose: () => void }) {
   const min = useAppState().minPasswordLength;
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [jobTitle, setJobTitle] = useState("");
   const [errors, setErrors] = useState<{ username?: string; password?: string }>({});
   const [busy, setBusy] = useState(false);
   const id = normalizeUsername(username);
@@ -104,7 +132,7 @@ function CreateUserDialog({ onClose }: { onClose: () => void }) {
     if (next.username || next.password) { setErrors(next); return; }
     setBusy(true);
     setErrors({});
-    const { ok, data } = await api.createUserApi(id, password);
+    const { ok, data } = await api.createUserApi(id, password, jobTitle.trim());
     setBusy(false);
     if (!ok) {
       const detail = String((data as any)?.detail || S.common.saveFailed);
@@ -120,6 +148,7 @@ function CreateUserDialog({ onClose }: { onClose: () => void }) {
   return (
     <Dialog
       title={S.users.add}
+      busy={busy}
       onClose={onClose}
       footer={
         <>
@@ -139,9 +168,25 @@ function CreateUserDialog({ onClose }: { onClose: () => void }) {
                value={password}
                onChange={(e) => { setPassword(e.target.value); setErrors({}); }} />
       </Field>
+      <Field label={S.users.jobTitle} hint={S.users.jobTitleHint}>
+        <input className="pf-input" list="job-title-presets" maxLength={60} placeholder={S.users.jobTitlePlaceholder}
+               value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} />
+        <datalist id="job-title-presets">
+          {S.users.jobTitlePresets.map((role) => (
+            <option key={role.value} value={role.value} label={role.label} />
+          ))}
+        </datalist>
+      </Field>
       {idOk && <p className="dlg-note">{S.users.defaultProject(id)}</p>}
     </Dialog>
   );
+}
+
+async function saveJobTitle(userId: string, jobTitle: string) {
+  const { ok, data } = await api.updateUserApi(userId, jobTitle);
+  if (!ok) { showToast((data as any)?.detail || getStrings().common.saveFailed, 3500); return; }
+  await loadUsers();
+  showToast(getStrings().users.jobTitleUpdated(userId));
 }
 
 function removeUser(userId: string) {

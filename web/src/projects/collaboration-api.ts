@@ -1,11 +1,14 @@
 import { CLIENT_HEADER } from "../api";
 import { call } from "./api";
 
-export const taskStates = { todo: "待处理", in_progress: "进行中", blocked: "受阻", done: "已完成" };
-export const priorities = { low: "低", medium: "中", high: "高", urgent: "紧急" };
+import { getProjectStrings } from "./i18n";
+
+export type TaskState = "todo" | "in_progress" | "blocked" | "done";
+export type TaskPriority = "low" | "medium" | "high" | "urgent";
+
 export interface WorkItem {
-  item_id: string; title: string; description: string; status: keyof typeof taskStates;
-  priority: keyof typeof priorities; assignee: string | null; start_date: string | null; due_date: string | null;
+  item_id: string; title: string; description: string; status: TaskState;
+  priority: TaskPriority; assignee: string | null; start_date: string | null; due_date: string | null;
   source_object_id: string | null; version: number; created_at: number; updated_at: number;
 }
 export interface Note { note_id: string; title: string; body: string; color: "white" | "blue" | "yellow" | "red"; pinned: number; version: number }
@@ -52,6 +55,6 @@ export async function uploadProjectDocument(id: string, file: File) {
     method: "POST", headers: { [CLIENT_HEADER]: "web" }, body,
   });
   const data = await response.json();
-  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `上传失败 (${response.status})`);
+  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : getProjectStrings().common.uploadFailedStatus(response.status));
   return data as ProjectDocument;
 }

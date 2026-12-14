@@ -166,6 +166,10 @@ class LibraryStore:
     def _library_sources(db, project_id):
         sources = [{"ref": r["document_id"], "path": "raw/sources/" + r["document_id"] + ".extracted.md", "title": r["name"], "content": r["content"]}
                    for r in db.execute("SELECT * FROM project_documents WHERE project_id=? AND status='ready' ORDER BY document_id", (project_id,))]
+        sources.extend({"ref": f"document:{r['page_id']}:{r['version']}",
+                        "path": f"raw/sources/{r['page_id']}.extracted.md", "title": r["title"], "content": r["content"]}
+                       for r in db.execute("""SELECT page_id,title,content,version FROM project_document_pages
+                           WHERE project_id=? AND archived=0 AND content!='' ORDER BY page_id""", (project_id,)))
         memory = db.execute("SELECT * FROM discussion_memory WHERE project_id=?", (project_id,)).fetchone()
         if memory:
             sources.append({"ref": "memory:discussion:" + str(memory["version"]), "path": "raw/sources/memory-discussion.extracted.md",
@@ -173,8 +177,13 @@ class LibraryStore:
         state = list(db.execute("SELECT * FROM state_objects WHERE project_id=? ORDER BY object_id", (project_id,)))
         if state:
             version = db.execute("SELECT state_version FROM projects WHERE project_id=?", (project_id,)).fetchone()[0]
+            approved = {"approval_status": "approved", "state_version": version,
+                        "object_status_meaning": "business_workflow",
+                        "objects": [{**dict(row), "content": json.loads(row["content"]),
+                                     "source_refs": json.loads(row["source_refs"]), "approval_status": "approved"}
+                                    for row in state]}
             sources.append({"ref": "state:" + str(version), "path": "raw/sources/approved-state.extracted.md", "title": "已审批的项目状态",
-                            "content": json.dumps([dict(r) for r in state], ensure_ascii=False, indent=2)})
+                            "content": json.dumps(approved, ensure_ascii=False, indent=2)})
         for row in db.execute("SELECT * FROM project_notes WHERE project_id=? ORDER BY note_id", (project_id,)):
             sources.append({"ref": f"note:{row['note_id']}:{row['version']}", "path": "raw/sources/" + row["note_id"] + ".extracted.md",
                             "title": row["title"], "content": row["body"]})

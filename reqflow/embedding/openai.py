@@ -6,7 +6,7 @@ part of the code from https://github.com/phidatahq/phidata
 """
 from os import getenv
 from dataclasses import dataclass
-from typing import Optional, Dict, List, Tuple, Any, Literal
+from typing import Optional, Dict, List, Tuple, Any, Literal, Union
 
 from openai import OpenAI as OpenAIClient
 from openai.types.create_embedding_response import CreateEmbeddingResponse
@@ -46,7 +46,7 @@ class OpenAIEmbedding(Embedding):
         self.openai_client = OpenAIClient(**_client_params)
         return self.openai_client
 
-    def _response(self, text: str) -> CreateEmbeddingResponse:
+    def _response(self, text: Union[str, List[str]]) -> CreateEmbeddingResponse:
         _request_params: Dict[str, Any] = {
             "input": text,
             "model": self.model,
@@ -78,7 +78,13 @@ class OpenAIEmbedding(Embedding):
         return embedding, None
 
     def get_embeddings(self, texts: List[str]) -> List[List[float]]:
-        return [self.get_embedding(text) for text in texts]
+        if not texts:
+            return []
+        response = self._response(texts)
+        rows = sorted(response.data, key=lambda row: row.index)
+        if len(rows) != len(texts) or [row.index for row in rows] != list(range(len(texts))):
+            raise ValueError("Embedding API returned missing or duplicate batch indices")
+        return [row.embedding for row in rows]
 
 
 if __name__ == '__main__':

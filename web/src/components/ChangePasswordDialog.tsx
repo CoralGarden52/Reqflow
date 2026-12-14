@@ -67,6 +67,7 @@ export function ChangePasswordDialog() {
   return (
     <Dialog
       title={S.users.changePassword}
+      busy={busy}
       onClose={close}
       footer={
         <>

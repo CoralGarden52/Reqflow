@@ -55,6 +55,7 @@ const en = {
 
   nav: {
     newChat: "New chat",
+    projects: "Projects",
     search: "Search",
     searchSessions: "Search sessions",
     cron: "Scheduled",
@@ -313,6 +314,7 @@ const en = {
     auxModel: "Auxiliary model (optional — for subagents and other cheap calls)",
     auxBaseUrl: "aux base_url (optional)",
     auxApiKey: "aux api_key (blank keeps the current one)",
+    reasoningEffortPlaceholder: "reasoning_effort (passed through as-is, e.g. max)",
     envBlock: "env block (optional)",
     memory: {
       tab: "Memory",
@@ -387,6 +389,8 @@ const en = {
   },
 
   users: {
+    loadFailed: "Could not load users.",
+    empty: "No users",
     title: "User management",
     add: "Add user",
     username: "Username",
@@ -396,6 +400,19 @@ const en = {
     role: "Role",
     roleAdmin: "Admin",
     roleUser: "User",
+    jobTitle: "Role / Function",
+    jobTitleUnset: "Unset",
+    jobTitleAria: (id: string) => `${id} role`,
+    jobTitlePlaceholder: "e.g. Product / Engineering / QA",
+    jobTitleHint: "e.g. Product, Engineering, QA, Design, Ops — used to auto-match assignees during scheduling",
+    jobTitleUpdated: (id: string) => `Updated role for ${id}`,
+    jobTitlePresets: [
+      { value: "产品", label: "Product" },
+      { value: "研发", label: "Engineering" },
+      { value: "测试", label: "QA" },
+      { value: "设计", label: "Design" },
+      { value: "运维", label: "Ops" },
+    ],
     defaultProject: (id: string) => `A default Project will be created: ${id}`,
     changePassword: "Change password",
     changeFor: (id: string) => `Changing the password for ${id}`,
@@ -489,7 +506,8 @@ const en = {
     mcpNeedsCommand: "stdio needs a command",
     mcpNeedsUrl: "sse/http needs a url",
     mcpCommandPlaceholder: "command, e.g. npx",
-    mcpArgsPlaceholder: "args, space separated",
+    mcpArgsPlaceholder: "args: space separated, or a JSON array for paths with spaces",
+    mcpArgsInvalid: "Arguments must be a JSON array of strings, such as [\"C:\\\\My Project\\\\server.py\"].",
     mcpEnv: "Environment variables (optional)",
     envKey: "Variable name",
     envValue: "Variable value",
@@ -576,6 +594,8 @@ const en = {
   },
 
   login: {
+    statusFailed: "Could not connect to the server. Check your connection and retry.",
+    retry: "Retry",
     noPassword: "There is no usable password on this gateway. Run",
     noPasswordTail: "on the machine running it, then come back.",
     signInAs: "Sign in as ",
@@ -633,6 +653,7 @@ const zh: Strings = {
 
   nav: {
     newChat: "新建对话",
+    projects: "项目协作",
     search: "搜索",
     searchSessions: "搜索会话",
     cron: "定时任务",
@@ -890,6 +911,7 @@ const zh: Strings = {
     auxModel: "辅助模型（可选，用于子代理等廉价调用）",
     auxBaseUrl: "aux base_url（可选）",
     auxApiKey: "aux api_key（留空保持不变）",
+    reasoningEffortPlaceholder: "reasoning_effort（原样透传，如 max）",
     envBlock: "env 块（可选）",
     memory: {
       tab: "记忆",
@@ -964,6 +986,8 @@ const zh: Strings = {
   },
 
   users: {
+    loadFailed: "用户列表加载失败。",
+    empty: "暂无用户",
     title: "用户管理",
     add: "新增用户",
     username: "用户名",
@@ -973,6 +997,19 @@ const zh: Strings = {
     role: "角色",
     roleAdmin: "管理员",
     roleUser: "用户",
+    jobTitle: "岗位 / 职能",
+    jobTitleUnset: "未设置",
+    jobTitleAria: (id: string) => `${id} 岗位`,
+    jobTitlePlaceholder: "例如：产品 / 研发 / 测试",
+    jobTitleHint: "如：产品、研发、测试、设计、运维，用于排期自动对应成员",
+    jobTitleUpdated: (id: string) => `已更新 ${id} 的岗位`,
+    jobTitlePresets: [
+      { value: "产品", label: "产品" },
+      { value: "研发", label: "研发" },
+      { value: "测试", label: "测试" },
+      { value: "设计", label: "设计" },
+      { value: "运维", label: "运维" },
+    ],
     defaultProject: (id: string) => `将自动创建默认 Project：${id}`,
     changePassword: "修改密码",
     changeFor: (id: string) => `正在修改 ${id} 的密码`,
@@ -1066,7 +1103,8 @@ const zh: Strings = {
     mcpNeedsCommand: "请填写启动命令",
     mcpNeedsUrl: "请填写服务器地址",
     mcpCommandPlaceholder: "启动命令，例如 npx",
-    mcpArgsPlaceholder: "命令参数，以空格分隔",
+    mcpArgsPlaceholder: "命令参数：空格分隔；含空格的路径请用 JSON 数组",
+    mcpArgsInvalid: "参数须为字符串 JSON 数组，例如 [\"C:\\\\My Project\\\\server.py\"]。",
     mcpEnv: "环境变量（可选）",
     envKey: "变量名",
     envValue: "变量值",
@@ -1155,6 +1193,8 @@ const zh: Strings = {
   login: {
     noPassword: "这台 gateway 上没有可用的密码。在运行它的机器上执行",
     noPasswordTail: "设一个，再回来登录。",
+    statusFailed: "无法连接服务器，请检查网络后重试。",
+    retry: "重试",
     signInAs: "账号是 ",
     fullStop: "。",
     printedOnStart: "，密码在首次启动时打印在终端里。",

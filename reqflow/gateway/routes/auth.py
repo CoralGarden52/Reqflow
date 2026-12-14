@@ -171,17 +171,30 @@ async def create_user(request: Request):
         raise HTTPException(status_code=400, detail="Password is required")
     username = accounts.normalize_account_id(str(body.get("username") or ""))
     role = str(body.get("role") or accounts.ROLE_USER)
+    job_title = str(body.get("job_title") or "").strip()[:60]
     if role != accounts.ROLE_USER:
         raise HTTPException(
             status_code=400,
             detail="New accounts are users. The seeded account is the only administrator.",
         )
     try:
-        accounts.store().create_account(username, password, role=accounts.ROLE_USER)
+        accounts.store().create_account(username, password, role=accounts.ROLE_USER, job_title=job_title)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     _scaffold_user(username)
-    return {"status": "ok", "user_id": username}
+    return {"status": "ok", "user_id": username, "job_title": job_title}
+
+
+@router.patch("/users/{user_id}")
+async def update_user(user_id: str, request: Request):
+    _require_admin(request)
+    body = await request.json()
+    job_title = str(body.get("job_title") or "").strip()[:60]
+    try:
+        accounts.store().set_job_title(user_id, job_title)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return {"status": "ok", "user_id": user_id, "job_title": job_title}
 
 
 @router.post("/users/{user_id}/password")

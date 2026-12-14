@@ -64,6 +64,26 @@ export function AppShell({
   const s = useAppState();
   const S = useStrings();
   const nav = useNavigate();
+  const { pathname } = useLocation();
+
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width: 768px)");
+    const collapse = () => { if (narrow.matches) setState({ sidebarCollapsed: true, accountPanelOpen: false }); };
+    collapse();
+    narrow.addEventListener("change", collapse);
+    return () => narrow.removeEventListener("change", collapse);
+  }, []);
+  useEffect(() => {
+    if (window.matchMedia("(max-width: 768px)").matches) setState({ sidebarCollapsed: true, accountPanelOpen: false });
+  }, [pathname, s.curSess]);
+  useEffect(() => {
+    if (s.sidebarCollapsed) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && window.matchMedia("(max-width: 768px)").matches) setState({ sidebarCollapsed: true });
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [s.sidebarCollapsed]);
 
   // Every page needs the same server state, and any of them can be the first
   // one loaded (a deep link to /traces is a cold start too).
@@ -80,15 +100,16 @@ export function AppShell({
 
   return (
     <>
-      <aside className={"sidebar" + (s.sidebarCollapsed ? " collapsed" : "")}>
+      <aside className={"sidebar" + (s.sidebarCollapsed ? " collapsed" : "") + (s.accountPanelOpen ? " account-open" : "")}>
         <div className="side-head">
           <div className="brand"><Logo /><span>ReqFlow</span></div>
-          <button className="ib" onClick={() => setState({ sidebarCollapsed: !s.sidebarCollapsed })}
-                  title={S.nav.collapse}><IconSidebar /></button>
+          <button className="ib" onClick={() => setState({ sidebarCollapsed: !s.sidebarCollapsed, accountPanelOpen: false })}
+                  title={s.sidebarCollapsed ? S.nav.expand : S.nav.collapse}
+                  aria-expanded={!s.sidebarCollapsed}><IconSidebar /></button>
         </div>
         <nav className="side-nav" aria-label={s.lang === "zh" ? "主导航" : "Primary"}>
-          <button className={"side-nav-item" + (active === "projects" ? " active" : "")} onClick={() => nav("/projects")} title="项目协作">
-            <span className="nav-icon"><IconDatabase /></span><span className="nav-label">项目协作</span>
+          <button className={"side-nav-item" + (active === "projects" ? " active" : "")} onClick={() => nav("/projects")} title={S.nav.projects}>
+            <span className="nav-icon"><IconDatabase /></span><span className="nav-label">{S.nav.projects}</span>
           </button>
           <button className="side-nav-item" onClick={() => { nav("/chat"); newChat(); }} title={S.nav.newChat}>
             <span className="nav-icon"><IconPlus /></span>
@@ -168,6 +189,8 @@ export function AppShell({
           </button>
         </div>
       </aside>
+      {!s.sidebarCollapsed && <div className="sidebar-backdrop" aria-hidden="true"
+        onClick={() => setState({ sidebarCollapsed: true, accountPanelOpen: false })} />}
       <div className={"account-pop-backdrop" + (s.accountPanelOpen ? " open" : "")}
            onClick={() => setState({ accountPanelOpen: false })} />
       {children}

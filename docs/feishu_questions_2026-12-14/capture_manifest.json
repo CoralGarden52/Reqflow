@@ -1,0 +1,301 @@
+{
+  "title": "DoVideoAI - Video Agent 副本",
+  "source": "https://my.feishu.cn/wiki/CwbNwCEffikzLWkSQBWc0eOpnfd",
+  "captured_date": "2026-12-14",
+  "browser": "Microsoft Edge",
+  "viewport_css": {
+    "width": 1440,
+    "height": 1200
+  },
+  "device_scale_factor": 1.5,
+  "screenshots": [
+    {
+      "file": "001_top.png",
+      "scrollTop": 0,
+      "purpose": "document"
+    },
+    {
+      "file": "002.png",
+      "scrollTop": 950,
+      "purpose": "document"
+    },
+    {
+      "file": "003.png",
+      "scrollTop": 1900,
+      "purpose": "document"
+    },
+    {
+      "file": "004.png",
+      "scrollTop": 2850,
+      "purpose": "document"
+    },
+    {
+      "file": "005.png",
+      "scrollTop": 3800,
+      "purpose": "document"
+    },
+    {
+      "file": "006.png",
+      "scrollTop": 4750,
+      "purpose": "document"
+    },
+    {
+      "file": "007.png",
+      "scrollTop": 5700,
+      "purpose": "document"
+    },
+    {
+      "file": "008.png",
+      "scrollTop": 6650,
+      "purpose": "document"
+    },
+    {
+      "file": "009.png",
+      "scrollTop": 7600,
+      "purpose": "document"
+    },
+    {
+      "file": "010.png",
+      "scrollTop": 8550,
+      "purpose": "document"
+    },
+    {
+      "file": "011.png",
+      "scrollTop": 9500,
+      "purpose": "document"
+    },
+    {
+      "file": "012.png",
+      "scrollTop": 10450,
+      "purpose": "document"
+    },
+    {
+      "file": "013.png",
+      "scrollTop": 11400,
+      "purpose": "document"
+    },
+    {
+      "file": "014.png",
+      "scrollTop": 12350,
+      "purpose": "document"
+    },
+    {
+      "file": "015.png",
+      "scrollTop": 13300,
+      "purpose": "document"
+    },
+    {
+      "file": "016.png",
+      "scrollTop": 14250,
+      "purpose": "document"
+    },
+    {
+      "file": "017.png",
+      "scrollTop": 15200,
+      "purpose": "document"
+    },
+    {
+      "file": "018.png",
+      "scrollTop": 16150,
+      "purpose": "document"
+    },
+    {
+      "file": "019.png",
+      "scrollTop": 17100,
+      "purpose": "document"
+    },
+    {
+      "file": "020.png",
+      "scrollTop": 18050,
+      "purpose": "document"
+    },
+    {
+      "file": "021.png",
+      "scrollTop": 19000,
+      "purpose": "document"
+    },
+    {
+      "file": "022.png",
+      "scrollTop": 19950,
+      "purpose": "document"
+    },
+    {
+      "file": "023.png",
+      "scrollTop": 20900,
+      "purpose": "document"
+    },
+    {
+      "file": "024.png",
+      "scrollTop": 21850,
+      "purpose": "document"
+    },
+    {
+      "file": "025.png",
+      "scrollTop": 22800,
+      "purpose": "document"
+    },
+    {
+      "file": "026.png",
+      "scrollTop": 23750,
+      "purpose": "document"
+    },
+    {
+      "file": "027.png",
+      "scrollTop": 24700,
+      "purpose": "document"
+    },
+    {
+      "file": "028.png",
+      "scrollTop": 25650,
+      "purpose": "document"
+    },
+    {
+      "file": "029.png",
+      "scrollTop": 26600,
+      "purpose": "document"
+    },
+    {
+      "file": "030.png",
+      "scrollTop": 27550,
+      "purpose": "document"
+    },
+    {
+      "file": "031.png",
+      "scrollTop": 28500,
+      "purpose": "document"
+    },
+    {
+      "file": "032.png",
+      "scrollTop": 29450,
+      "purpose": "document"
+    },
+    {
+      "file": "033.png",
+      "scrollTop": 30400,
+      "purpose": "document"
+    },
+    {
+      "file": "034.png",
+      "scrollTop": 31350,
+      "purpose": "document"
+    },
+    {
+      "file": "035.png",
+      "scrollTop": 32300,
+      "purpose": "document"
+    },
+    {
+      "file": "036.png",
+      "scrollTop": 33250,
+      "purpose": "document"
+    },
+    {
+      "file": "037.png",
+      "scrollTop": 34200,
+      "purpose": "document"
+    },
+    {
+      "file": "038.png",
+      "scrollTop": 35150,
+      "purpose": "document"
+    },
+    {
+      "file": "039.png",
+      "scrollTop": 36100,
+      "purpose": "document"
+    },
+    {
+      "file": "040.png",
+      "scrollTop": 37050,
+      "purpose": "document"
+    },
+    {
+      "file": "041.png",
+      "scrollTop": 38000,
+      "purpose": "document"
+    },
+    {
+      "file": "042.png",
+      "scrollTop": 38950,
+      "purpose": "document"
+    },
+    {
+      "file": "043.png",
+      "scrollTop": 39900,
+      "purpose": "document"
+    },
+    {
+      "file": "044.png",
+      "scrollTop": 40850,
+      "purpose": "document"
+    },
+    {
+      "file": "045.png",
+      "scrollTop": 41800,
+      "purpose": "document"
+    },
+    {
+      "file": "046.png",
+      "scrollTop": 42750,
+      "purpose": "document"
+    },
+    {
+      "file": "047.png",
+      "scrollTop": 43700,
+      "purpose": "document"
+    },
+    {
+      "file": "048.png",
+      "scrollTop": 44650,
+      "purpose": "document"
+    },
+    {
+      "file": "049.png",
+      "scrollTop": 45600,
+      "purpose": "document"
+    },
+    {
+      "file": "050.png",
+      "scrollTop": 46550,
+      "purpose": "document"
+    },
+    {
+      "file": "051.png",
+      "scrollTop": 47500,
+      "purpose": "document"
+    },
+    {
+      "file": "052.png",
+      "scrollTop": 48450,
+      "purpose": "document"
+    },
+    {
+      "file": "053.png",
+      "scrollTop": 49400,
+      "purpose": "document"
+    },
+    {
+      "file": "054.png",
+      "scrollTop": 50117.390625,
+      "purpose": "document"
+    },
+    {
+      "file": "055.png",
+      "scrollTop": 50117.390625,
+      "purpose": "bottom verification"
+    }
+  ],
+  "ocr_engine": "RapidOCR ONNXRuntime 1.2.3",
+  "ocr_source_project": "https://github.com/RapidAI/RapidOCR",
+  "q_numbered_entries": 91,
+  "additional_question_lines": 12,
+  "rotated_or_numeric_noise_lines_removed": 0,
+  "additional_question_entries": 12,
+  "notes": [
+    "正文 54 张；第 55 张用于确认已到达底部，内容与第 54 张重复。",
+    "另存 5 张目录截图。",
+    "Embedding 章节原文从 Q8 跳至 Q10，未自行补造 Q9。",
+    "识别文字已删除指定姓名、倾斜水印及访客标记；原始截图保留。",
+    "代码块横向超出视口的回答未展开，问题标题已核对。"
+  ]
+}

@@ -43,6 +43,7 @@ from .services.peer_bridge import PeerBridge
 from .services.router import MessageRouter
 from .routes import auth as auth_routes, chat, settings as settings_routes, scheduler as scheduler_routes, channels, ws, plugins as plugins_routes, traces as traces_routes, workspace as workspace_routes
 from .routes import project_collaboration
+from .routes import document_collaboration as document_collaboration_routes
 from .routes import projects as project_routes
 from reqflow.projects.models import ProjectError
 
@@ -149,6 +150,9 @@ async def lifespan(app: FastAPI):
         ProjectStore(Path(os.getenv("REQFLOW_PROJECTS_DIR", REQFLOW_PROJECTS_DIR)) / "governance.sqlite3"), deps.channel_manager,
     )
     deps.project_service.start()
+    from .document_collaboration import DocumentCollaborationService
+    deps.document_collaboration = DocumentCollaborationService(deps.project_service)
+    await deps.document_collaboration.start()
 
     # Cron scheduler — uses the same SDK cron module (reqflow.cron.*) and
     # jobs.json store as the CLI, never the OS crontab. Gated by the same
@@ -290,6 +294,9 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     logger.info("Shutting down...")
+    if deps.document_collaboration:
+        await deps.document_collaboration.close()
+        deps.document_collaboration = None
     if deps.project_service:
         await deps.project_service.close()
         deps.project_service = None
@@ -412,6 +419,7 @@ async def web_favicon(request: Request):
 @app.get("/assistant/{full_path:path}", response_class=HTMLResponse)
 @app.get("/projects", response_class=HTMLResponse)
 @app.get("/projects/{full_path:path}", response_class=HTMLResponse)
+@app.get("/shared/{full_path:path}", response_class=HTMLResponse)
 @app.get("/login", response_class=HTMLResponse)
 async def web_spa(full_path: str = ""):
     """Serve the SPA shell. Client router owns /chat, /traces, /users,
@@ -461,6 +469,8 @@ app.include_router(settings_routes.router)
 app.include_router(chat.router)
 app.include_router(workspace_routes.router)
 app.include_router(project_collaboration.router)
+app.include_router(document_collaboration_routes.router)
+app.include_router(document_collaboration_routes.public_router)
 app.include_router(traces_routes.router)
 app.include_router(scheduler_routes.router)
 app.include_router(plugins_routes.router)

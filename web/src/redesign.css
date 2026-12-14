@@ -114,6 +114,16 @@ button, input, select, textarea { font-family: var(--sans); }
 .welcome p { font-size: 14px; }
 [data-theme="dark"] .w-icon-img { background: #eeeeE7; border-radius: 14px; padding: 5px; }
 .settings-modal, .plugins-modal, .dlg { border-radius: 14px; border: 1px solid var(--border); }
+.modal-overlay { width: 100%; max-width: none; height: 100%; max-height: none; margin: 0; padding: 0; border: 0; color: var(--fg); }
+.modal-overlay::backdrop { background: transparent; }
+.toast { max-width: calc(100vw - 32px); white-space: normal; overflow-wrap: anywhere; }
+.dlg-fields { display: flex; flex-direction: column; gap: 12px; border: 0; padding: 0; margin: 0; min-width: 0; }
+.cron-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+.sidebar-backdrop { display: none; }
+.files-backdrop { display: none; }
+.s-main { border: 0; padding: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.s-item:focus-within .s-actions { opacity: 1; transform: translateY(-50%); }
+.s-item:focus-within .mt { visibility: hidden; }
 .settings-head, .plugins-head, .dlg-head { padding: 18px 22px; }
 .settings-body { padding: 20px 22px; }
 .settings-head h3, .dlg-head h3 { font-size: 17px; }
@@ -169,7 +179,34 @@ button, input, select, textarea { font-family: var(--sans); }
 @media (max-width: 768px) {
   .main { height: 100dvh; margin: 0; border: 0; border-radius: 0; }
   .sidebar.collapsed { width: 48px; min-width: 48px; overflow: visible; }
-  .sidebar.collapsed ~ .main { margin-left: 48px; }
+  .sidebar.collapsed ~ .main, .sidebar.collapsed ~ .trace-main { margin-left: 48px; }
+  .sidebar { height: 100dvh; transition: transform var(--t), opacity var(--t); }
+  .sidebar.account-open { z-index: 220; }
+  .sidebar-backdrop { display: block; position: fixed; inset: 0; z-index: 99; background: rgba(0, 0, 0, .35); }
+  .sidebar .ib, .sidebar .side-nav-item { min-width: 44px; min-height: 44px; }
+  .sidebar.collapsed .side-nav { padding: 2px; }
+  .sidebar.collapsed .side-nav-item { width: 44px; height: 44px; }
+  .sidebar.collapsed .side-head { gap: 2px; }
+  .sidebar .s-item { padding-left: 8px; }
+  .sidebar .s-item .s-actions { position: static; opacity: 1; transform: none; }
+  .sidebar .s-item .db { min-width: 44px; min-height: 44px; }
+  .sidebar .s-item .mt:not(.busy):not(.unread) { display: none; }
+  .files-backdrop { display: block; position: fixed; inset: 0; z-index: 149; background: rgba(0, 0, 0, .35); }
+  .files-panel { position: fixed; inset: 0 0 0 auto; z-index: 150; height: 100dvh; max-width: calc(100vw - 48px); }
+  .files-panel-inner { max-width: 100%; }
+  .files-resize { display: none; }
+  .files-panel button, .files-panel label.ws-upload { min-height: 44px; }
+  .files-panel input { font-size: 16px; }
+  .trace-main { padding: 16px 12px 28px; }
+  .trace-head { flex-wrap: wrap; }
+  .trace-head-r { max-width: 100%; flex-wrap: wrap; }
+  .plugins-tabs { flex-wrap: wrap; }
+  .plugins-search { width: 100%; flex: 1 1 100%; margin-left: 0; }
+  .settings-head, .plugins-head, .dlg-head { padding: 14px 16px; }
+  .settings-head h3, .plugins-head h3 { min-width: 0; overflow-wrap: anywhere; }
+  .settings-head-actions { flex-wrap: wrap; justify-content: flex-end; }
+  .modal-overlay input:not([type="checkbox"]):not([type="radio"]), .modal-overlay select, .modal-overlay textarea { font-size: 16px; }
+  .modal-overlay button { min-height: 44px; }
   .topbar { min-height: 56px; padding: 10px 16px; border-radius: 0; }
   .page-body { padding: 22px 16px 32px; }
   .input-area { padding: 10px 14px 14px; border-radius: 0; }

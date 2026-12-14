@@ -34,6 +34,6 @@ def prepare_context(context, model, compact_token_limit=None):
     tool = GovernanceContextTool(context)
     request = encode({"project_id": context["project_id"], "request": context["request"],
         "context_sections": {key: len(value) for key, value in tool.sections.items()},
-        "instruction": "完整上下文已保存在本次运行快照。先用 read_governance_context 分段读取 messages、state 及分析结果，"
+        "instruction": "完整上下文已保存在本次运行快照。用 read_governance_context 分段读取本次任务涉及的字段，"
                        "再按需读取其余字段。必须核对当前快照，不能只凭历史记忆生成结果。只读取本次工具提供的内容。"})
     return request, [tool]

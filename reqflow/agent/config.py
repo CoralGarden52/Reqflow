@@ -277,11 +277,10 @@ class ExperienceConfig:
     # LLM classification confidence threshold for persisting corrections
     feedback_confidence_threshold: float = 0.8
 
-    # Boundary policy for the LLM correction judge. Cheap prefilter (explicit
-    # rule prefixes + strong negations) still fires per-turn — only the
-    # fall-through LLM scan is batched. Every N turns, the buffered
-    # (user, assistant) pairs are passed to one LLM call that scans for
-    # corrections across the window. 0 disables the periodic trigger;
+    # Boundary policy for contextual LLM review. Every N turns, buffered
+    # user/assistant turns and execution evidence are passed to one LLM call.
+    # No keyword prefilter can directly persist a correction.
+    # 0 disables the periodic trigger;
     # on_pre_compact still flushes accumulated buffer.
     judge_every_n_turns: int = 10
     # Frequency cap (seconds) across processes. Same idea as

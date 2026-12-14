@@ -23,7 +23,7 @@ class GroupStore:
         for row in db.execute("SELECT project_id FROM projects WHERE group_code IS NULL").fetchall():
             db.execute("UPDATE projects SET group_code=? WHERE project_id=?", (group_number(db), row[0]))
 
-    def join_group(self, account_id, code):
+    def join_group(self, account_id, code, job_title=""):
         with self.connection() as db:
             project = db.execute("SELECT * FROM projects WHERE group_code=? AND channel!='archived'", (code,)).fetchone()
             if project is None:
@@ -34,8 +34,8 @@ class GroupStore:
                 raise ProjectError("你已被移出此群，请联系管理员重新邀请。", 403)
             if member is None:
                 member_id = "mem_" + uuid4().hex
-                db.execute("INSERT INTO members(member_id,project_id,display_name,role,account_id) VALUES(?,?,?,'member',?)",
-                           (member_id, project["project_id"], account_id, account_id))
+                db.execute("INSERT INTO members(member_id,project_id,display_name,role,account_id,job_title) VALUES(?,?,?,'member',?,?)",
+                           (member_id, project["project_id"], account_id, account_id, str(job_title or "").strip()[:60]))
                 self._event(db, project["project_id"], "member_joined", "join:" + uuid4().hex,
                             {"member_id": member_id, "joined_at": time.time()})
             pid = project["project_id"]

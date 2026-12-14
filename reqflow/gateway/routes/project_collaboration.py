@@ -1,11 +1,15 @@
 """Authenticated APIs for native group project views and documents."""
 import hashlib
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from pydantic import ValidationError
 
 from reqflow.projects.collaboration_models import (
     NoteInput,
@@ -17,13 +21,88 @@ from reqflow.projects.collaboration_models import (
     WikiSettingsInput,
     WorkItemInput,
 )
+from reqflow.projects.document_models import (
+    DocumentAccess,
+    DocumentComment,
+    DocumentCommentState,
+    DocumentCreate,
+    DocumentRestore,
+    DocumentUpdate,
+)
 from reqflow.projects.library import FORMATS
 from reqflow.projects.library_tools import query_library
+from reqflow.projects.models import ProjectError
+from reqflow.projects.work_agent_models import WorkAgentRequest, WorkPlanReview
+from reqflow.projects.work_scheduling import AnalysisScheduleRequest, build_work_schedule
 
 from ..config import settings
 from .projects import ProjectDependency, account
 
 router = APIRouter(prefix="/api/projects/{project_id}", tags=["project-collaboration"])
+
+
+@router.get("/analysis-schedule")
+async def analysis_schedule_status(project_id: str, request: Request, svc: ProjectDependency):
+    return svc.store.analysis_schedule_status(project_id, account(request))
+
+
+@router.post("/analysis-schedule", status_code=201)
+async def schedule_pending_analyses(project_id: str, body: AnalysisScheduleRequest,
+                                    request: Request, svc: ProjectDependency):
+    actor = account(request)
+    if body.start_date < datetime.now(ZoneInfo(body.timezone)).date():
+        raise ProjectError("排期开始日期不能早于当前日期。")
+    context = svc.store.batch_schedule_context(project_id, actor, body.start_date.isoformat(), body.timezone)
+    run_ids = context["analysis"]["run_ids"]
+    instruction = f"按尚未排期的分析结果（{', '.join(run_ids)}）中的任务排期，从 {body.start_date}（{body.timezone}）开始，写入协作任务。"
+    raw = await svc.work_agent.schedule(project_id, instruction, context)
+    try:
+        draft = build_work_schedule(context, raw)
+    except ValidationError as exc:
+        raise ProjectError("Agent 排期未通过字段校验：" + str(exc)) from exc
+    return svc.store.save_work_plan(project_id, actor,
+        {"instruction": instruction, "idempotency_key": "analysis-schedule:" + uuid4().hex, "apply": True}, draft, context)
+
+
+@router.post("/governance-runs/{run_id}/schedule", status_code=201)
+async def schedule_analysis(project_id: str, run_id: str, body: AnalysisScheduleRequest,
+                            request: Request, svc: ProjectDependency):
+    actor = account(request)
+    existing = svc.store.find_analysis_schedule(project_id, actor, run_id)
+    if existing is not None:
+        return existing
+    if body.start_date < datetime.now(ZoneInfo(body.timezone)).date():
+        raise ProjectError("排期开始日期不能早于当前日期。")
+    context = svc.store.analysis_schedule_context(project_id, actor, run_id, body.start_date.isoformat(), body.timezone)
+    instruction = f"按分析 {run_id} 中的任务排期，从 {body.start_date}（{body.timezone}）开始，写入协作任务。"
+    raw = await svc.work_agent.schedule(project_id, instruction, context)
+    try:
+        draft = build_work_schedule(context, raw)
+    except ValidationError as exc:
+        raise ProjectError("Agent 排期未通过字段校验：" + str(exc)) from exc
+    return svc.store.save_work_plan(project_id, actor,
+        {"instruction": instruction, "idempotency_key": "analysis-schedule:" + uuid4().hex, "apply": True}, draft, context)
+
+
+@router.get("/work-plans")
+async def work_plans(project_id: str, request: Request, svc: ProjectDependency):
+    return {"plans": svc.store.work_plans(project_id, account(request))}
+
+
+@router.post("/work-plans", status_code=201)
+async def create_work_plan(project_id: str, body: WorkAgentRequest, request: Request, svc: ProjectDependency):
+    actor, payload = account(request), body.model_dump()
+    existing = svc.store.find_work_plan(project_id, actor, payload)
+    if existing is not None:
+        return existing
+    context = svc.store.work_agent_context(project_id, actor)
+    draft = await svc.work_agent.plan(project_id, body.instruction, context)
+    return svc.store.save_work_plan(project_id, actor, payload, draft, context)
+
+
+@router.post("/work-plans/{plan_id}/review")
+async def review_work_plan(project_id: str, plan_id: str, body: WorkPlanReview, request: Request, svc: ProjectDependency):
+    return svc.store.review_work_plan(project_id, account(request), plan_id, body.decision, body.snapshot_hash)
 
 
 @router.get("/work-items")
@@ -218,3 +297,69 @@ async def delete_wiki_page(project_id: str, page_id: str, version: int, request:
 @router.get("/wiki/pages/{page_id}/revisions/{version}")
 async def wiki_revision(project_id: str, page_id: str, version: int, request: Request, svc: ProjectDependency):
     return svc.store.wiki_revision(project_id, account(request), page_id, version)
+
+
+@router.get("/document-pages")
+async def document_pages(project_id: str, request: Request, svc: ProjectDependency):
+    return {"pages": svc.store.document_pages(project_id, account(request))}
+
+
+@router.post("/document-pages", status_code=201)
+async def create_document_page(project_id: str, body: DocumentCreate, request: Request, svc: ProjectDependency):
+    return svc.store.create_document_page(project_id, account(request), body.model_dump())
+
+
+@router.get("/document-pages/{page_id}")
+async def document_page(project_id: str, page_id: str, request: Request, svc: ProjectDependency):
+    return svc.store.document_page(project_id, account(request), page_id)
+
+
+@router.put("/document-pages/{page_id}")
+async def update_document_page(project_id: str, page_id: str, body: DocumentUpdate, request: Request, svc: ProjectDependency):
+    return svc.store.update_document_page(project_id, account(request), page_id, body.model_dump())
+
+
+@router.put("/document-pages/{page_id}/access")
+async def document_access(project_id: str, page_id: str, body: DocumentAccess, request: Request, svc: ProjectDependency):
+    return svc.store.set_document_access(project_id, account(request), page_id, body.model_dump())
+
+
+@router.get("/document-pages/{page_id}/revisions/{version}")
+async def document_revision(project_id: str, page_id: str, version: int, request: Request, svc: ProjectDependency):
+    return svc.store.document_revision(project_id, account(request), page_id, version)
+
+
+@router.post("/document-pages/{page_id}/restore")
+async def restore_document_page(project_id: str, page_id: str, body: DocumentRestore, request: Request, svc: ProjectDependency):
+    return svc.store.restore_document_page(project_id, account(request), page_id, body.model_dump())
+
+
+@router.delete("/document-pages/{page_id}")
+async def archive_document_page(project_id: str, page_id: str, request: Request, svc: ProjectDependency, version: int = Query(ge=1)):
+    return svc.store.archive_document_page(project_id, account(request), page_id, version)
+
+
+@router.get("/document-pages/{page_id}/export")
+async def export_document_page(project_id: str, page_id: str, request: Request, svc: ProjectDependency):
+    from urllib.parse import quote
+
+    page = svc.store.document_page(project_id, account(request), page_id)
+    filename = quote(page["title"] + ".md", safe="")
+    return Response("# " + page["title"] + "\n\n" + page["content"], media_type="text/markdown",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"})
+
+
+@router.get("/document-pages/{page_id}/comments")
+async def document_comments(project_id: str, page_id: str, request: Request, svc: ProjectDependency):
+    return {"comments": svc.store.document_comments(project_id, account(request), page_id)}
+
+
+@router.post("/document-pages/{page_id}/comments", status_code=201)
+async def add_document_comment(project_id: str, page_id: str, body: DocumentComment, request: Request, svc: ProjectDependency):
+    return svc.store.add_document_comment(project_id, account(request), page_id, body.model_dump())
+
+
+@router.patch("/document-pages/{page_id}/comments/{comment_id}")
+async def resolve_document_comment(project_id: str, page_id: str, comment_id: str, body: DocumentCommentState,
+                                   request: Request, svc: ProjectDependency):
+    return svc.store.resolve_document_comment(project_id, account(request), page_id, comment_id, body.resolved)

@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Dialog } from "../components/Dialog";
 import { IconPencil } from "../icons";
 import { call, type Project } from "./api";
+import { useProjectStrings } from "./i18n";
 
 interface ProjectRenameProps {
   project: Project;
@@ -9,6 +10,7 @@ interface ProjectRenameProps {
 }
 
 export function ProjectRename({ project, onRenamed }: ProjectRenameProps) {
+  const s = useProjectStrings();
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -24,22 +26,22 @@ export function ProjectRename({ project, onRenamed }: ProjectRenameProps) {
       await onRenamed();
       setEditing(false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "修改失败，请重试");
+      setError(e instanceof Error ? e.message : s.projectRename.failed);
     } finally { setBusy(false); }
   }
 
   return <>
-    <button type="button" className="ib project-rename-button" aria-label="修改项目名称" title="修改名称"
+    <button type="button" className="ib project-rename-button" aria-label={s.projectRename.dialogTitle} title={s.projectRename.triggerBtn}
       onClick={() => { setName(project.name); setError(""); setEditing(true); }}><IconPencil /></button>
-    {editing && <Dialog title="修改项目名称" onClose={close}>
+    {editing && <Dialog title={s.projectRename.dialogTitle} onClose={close}>
       <form className="project-form project-rename-form" onSubmit={save} onKeyDown={e => {
         if (e.key === "Escape") { e.stopPropagation(); close(); }
       }}>
-        <label>项目名称<input aria-label="项目名称" autoFocus required maxLength={120} disabled={busy}
+        <label>{s.projectRename.label}<input aria-label={s.projectRename.placeholder} autoFocus required maxLength={120} disabled={busy}
           value={name} onChange={e => setName(e.target.value)} /></label>
         {error && <p className="project-error" role="alert">{error}</p>}
-        <div className="project-actions"><button className="btn" type="button" disabled={busy} onClick={close}>取消</button>
-          <button className="btn primary" disabled={busy || !name.trim() || name.trim() === project.name}>{busy ? "保存中…" : "保存"}</button></div>
+        <div className="project-actions"><button className="btn" type="button" disabled={busy} onClick={close}>{s.common.cancel}</button>
+          <button className="btn primary" disabled={busy || !name.trim() || name.trim() === project.name}>{busy ? s.common.saving : s.common.save}</button></div>
       </form>
     </Dialog>}
   </>;

@@ -1,6 +1,8 @@
 """SQLite source of truth. Business state changes only in review()."""
 import hashlib
 import json
+import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -16,6 +18,11 @@ from .collaboration import SCHEMA as COLLABORATION_SCHEMA
 from .collaboration import CollaborationStore
 from .communication import SCHEMA as COMMUNICATION_SCHEMA
 from .communication import CommunicationStore
+from .document_collaboration_store import SCHEMA as DOCUMENT_COLLABORATION_SCHEMA
+from .document_collaboration_store import DocumentCollaborationStore
+from .document_pages import SCHEMA as DOCUMENT_PAGES_SCHEMA
+from .document_pages import DocumentPageStore
+from .execution_checkpoints import ExecutionCheckpoints
 from .groups import GroupStore
 from .jobs import CURRENT_LEASE
 from .jobs import SCHEMA as WORKER_SCHEMA
@@ -28,6 +35,8 @@ from .updates import ProjectUpdates
 from .wiki import WikiStore
 from .wiki_knowledge import SCHEMA as WIKI_KNOWLEDGE_SCHEMA
 from .wiki_knowledge import WikiKnowledgeStore
+from .work_plans import SCHEMA as WORK_PLAN_SCHEMA
+from .work_plans import WorkPlanStore
 from .workspace import WorkspaceStore
 
 
@@ -102,7 +111,8 @@ CREATE TABLE IF NOT EXISTS history (
 
 
 class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalStore, CommunicationStore, WorkspaceStore,
-                   CollaborationStore, LibraryStore, WikiStore, WikiKnowledgeStore):
+                    CollaborationStore, LibraryStore, WikiStore, WikiKnowledgeStore, WorkPlanStore, ExecutionCheckpoints,
+                    DocumentPageStore, DocumentCollaborationStore):
     def __init__(self, path: str | Path):
         from .agent_runtime import ProjectAgentRuntime
 
@@ -115,14 +125,18 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
             db.execute("PRAGMA journal_mode=WAL")
         with self.connection() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version > 7:
+            if version > 8:
                 raise RuntimeError("Project database was created by a newer ReqFlow version")
             db.executescript(SCHEMA)
             db.executescript(JOURNAL_SCHEMA)
             db.executescript(WORKER_SCHEMA)
             db.executescript(COMMUNICATION_SCHEMA)
             db.executescript(COLLABORATION_SCHEMA)
+            db.executescript(WORK_PLAN_SCHEMA)
             db.executescript(LIBRARY_SCHEMA)
+            db.executescript(DOCUMENT_PAGES_SCHEMA)
+            db.executescript(DOCUMENT_COLLABORATION_SCHEMA)
+            self._migrate_document_collaboration(db)
             db.executescript(WIKI_KNOWLEDGE_SCHEMA)
             db.executescript(APPROVAL_SCHEMA)
             self._migrate_wiki(db)
@@ -133,13 +147,27 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
                     db.execute(f"ALTER TABLE agent_calls ADD COLUMN {column} TEXT")
             self._migrate_chat(db)
             db.execute("BEGIN IMMEDIATE")
+            if "job_title" not in {r[1] for r in db.execute("PRAGMA table_info(members)")}:
+                db.execute("ALTER TABLE members ADD COLUMN job_title TEXT NOT NULL DEFAULT ''")
             self._migrate_groups(db)
             self._migrate_channels(db)
-            db.execute("PRAGMA user_version=7")
+            db.execute("PRAGMA user_version=8")
             if version < 7:
                 for project in db.execute("SELECT project_id FROM projects WHERE channel='reqflow'").fetchall():
                     if self._library_sources(db, project["project_id"]):
                         self._queue_wiki(db, project["project_id"], "knowledge_upgrade")
+
+    @staticmethod
+    def _migrate_document_collaboration(db):
+        page_columns = {row[1] for row in db.execute("PRAGMA table_info(project_document_pages)")}
+        for name, declaration in (("collaboration_initialized", "INTEGER NOT NULL DEFAULT 0"),
+                                  ("parent_page_id", "TEXT"), ("sort_order", "REAL NOT NULL DEFAULT 0")):
+            if name not in page_columns:
+                db.execute(f"ALTER TABLE project_document_pages ADD COLUMN {name} {declaration}")
+        comment_columns = {row[1] for row in db.execute("PRAGMA table_info(project_document_comments)")}
+        for name in ("anchor_from", "anchor_to"):
+            if name not in comment_columns:
+                db.execute(f"ALTER TABLE project_document_comments ADD COLUMN {name} TEXT")
 
     @contextmanager
     def connection(self, *, readonly=False):
@@ -208,6 +236,115 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
                         {"previous_name": previous, "name": name, "member_id": member["member_id"]})
         return self.detail(project_id, account_id)
 
+    @staticmethod
+    def _assert_deletable(db, project_id, account_id):
+        member = ProjectStore.require_member(db, project_id, account_id, manage=True)
+        ChannelStore.require_channel(db, project_id, "reqflow")
+        now = time.time()
+        busy = db.execute(
+            "SELECT 1 FROM project_worker_jobs WHERE project_id=? AND status='running' AND lease_until>? LIMIT 1",
+            (project_id, now),
+        ).fetchone()
+        if busy is None:
+            busy = db.execute(
+                "SELECT 1 FROM project_worker_locks WHERE resource=? AND lease_until>? LIMIT 1",
+                (f"project:{project_id}", now),
+            ).fetchone()
+        if busy is not None:
+            raise ProjectError("当前站内群仍有后台任务正在运行，请稍后再试。", 409)
+        return member
+
+    def authorize_delete(self, project_id, account_id):
+        with self.read_connection() as db:
+            self._assert_deletable(db, project_id, account_id)
+            run_ids = [row[0] for row in db.execute(
+                "SELECT run_id FROM runs WHERE project_id=? AND status IN ('queued','running')", (project_id,))]
+            execution_ids = [row[0] for row in db.execute(
+                "SELECT execution_id FROM project_executions WHERE project_id=? AND status IN ('queued','running')",
+                (project_id,))]
+            document_ids = [row[0] for row in db.execute(
+                "SELECT document_id FROM project_documents WHERE project_id=? AND status IN ('pending','processing')",
+                (project_id,))]
+            query_ids = [row[0] for row in db.execute(
+                "SELECT query_id FROM project_wiki_queries WHERE project_id=? AND status IN ('pending','running')",
+                (project_id,))]
+            return {"run_ids": run_ids, "execution_ids": execution_ids,
+                    "document_ids": document_ids, "query_ids": query_ids}
+
+    def delete_project(self, project_id, account_id):
+        with self.connection() as db:
+            self._assert_deletable(db, project_id, account_id)
+            connections = db.execute(
+                "SELECT connection_id,project_a,project_b,status FROM project_connections WHERE project_a=? OR project_b=?",
+                (project_id, project_id),
+            ).fetchall()
+            for conn in connections:
+                other = conn["project_b"] if conn["project_a"] == project_id else conn["project_a"]
+                if conn["status"] in ("pending", "active"):
+                    self._event(db, other, "connection_revoked", f"connection:{conn['connection_id']}:deleted",
+                                {"connection_id": conn["connection_id"], "deleted_project_id": project_id})
+            page_filter = "page_id IN (SELECT page_id FROM project_document_pages WHERE project_id=?)"
+            exec_filter = "execution_id IN (SELECT execution_id FROM project_executions WHERE project_id=?)"
+            db.execute(f"DELETE FROM project_execution_checkpoints WHERE {exec_filter}", (project_id,))
+            db.execute(f"DELETE FROM project_execution_tools WHERE {exec_filter}", (project_id,))
+            db.execute("DELETE FROM project_executions WHERE project_id=?", (project_id,))
+            db.execute(f"DELETE FROM project_document_named_versions WHERE {page_filter}", (project_id,))
+            db.execute(f"UPDATE project_document_comments SET parent_id=NULL WHERE {page_filter}", (project_id,))
+            db.execute(f"DELETE FROM project_document_comments WHERE {page_filter}", (project_id,))
+            db.execute(f"DELETE FROM project_document_acl WHERE {page_filter}", (project_id,))
+            db.execute(f"DELETE FROM project_document_public_links WHERE {page_filter}", (project_id,))
+            db.execute(f"DELETE FROM project_document_attachments WHERE {page_filter}", (project_id,))
+            db.execute("DELETE FROM project_document_notifications WHERE project_id=?", (project_id,))
+            db.execute(f"DELETE FROM project_document_suggestions WHERE {page_filter}", (project_id,))
+            db.execute(f"DELETE FROM project_document_revisions WHERE {page_filter}", (project_id,))
+            db.execute("DELETE FROM project_document_pages WHERE project_id=?", (project_id,))
+            db.execute(
+                "DELETE FROM project_wiki_tools WHERE job_id IN (SELECT job_id FROM project_wiki_jobs WHERE project_id=?)",
+                (project_id,),
+            )
+            db.execute("DELETE FROM project_wiki_jobs WHERE project_id=?", (project_id,))
+            db.execute(
+                "DELETE FROM project_wiki_revisions WHERE page_id IN (SELECT page_id FROM project_wiki_pages WHERE project_id=?)",
+                (project_id,),
+            )
+            db.execute("DELETE FROM project_wiki_pages WHERE project_id=?", (project_id,))
+            for table in ("project_wiki_settings", "project_wiki_relations", "project_wiki_source_cache",
+                          "project_wiki_reviews", "project_wiki_queries", "project_documents", "project_work_plans",
+                          "project_work_items", "project_notes", "project_templates", "project_template_applications"):
+                db.execute(f"DELETE FROM {table} WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM project_progress_queries WHERE source_project_id=? OR target_project_id=?",
+                       (project_id, project_id))
+            db.execute("DELETE FROM project_progress_receipts WHERE project_id=? OR source_project_id=?",
+                       (project_id, project_id))
+            db.execute("DELETE FROM project_connections WHERE project_a=? OR project_b=?", (project_id, project_id))
+            db.execute("DELETE FROM project_progress WHERE project_id=?", (project_id,))
+            cs_filter = "change_set_id IN (SELECT change_set_id FROM change_sets WHERE project_id=?)"
+            db.execute(f"DELETE FROM project_item_reviews WHERE {cs_filter}", (project_id,))
+            db.execute(f"DELETE FROM project_item_comments WHERE {cs_filter}", (project_id,))
+            db.execute(f"DELETE FROM reviews WHERE {cs_filter}", (project_id,))
+            db.execute("DELETE FROM history WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM state_objects WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM change_sets WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM agent_calls WHERE run_id IN (SELECT run_id FROM runs WHERE project_id=?)",
+                       (project_id,))
+            db.execute("DELETE FROM project_outbox WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM project_events WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM project_chat_messages WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM runs WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM inbox WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM bindings WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM identities WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM project_worker_jobs WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM project_worker_locks WHERE resource=?", (f"project:{project_id}",))
+            db.execute("DELETE FROM project_workspaces WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM discussion_memory WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM members WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM projects WHERE project_id=?", (project_id,))
+        if re.fullmatch(r"prj_[a-f0-9]{32}", project_id):
+            shutil.rmtree(self.library_root(project_id), ignore_errors=True)
+            shutil.rmtree(self.agent_runtime.root / project_id, ignore_errors=True)
+        return {"deleted": True, "project_id": project_id}
+
     def list_projects(self, account_id, channel=None):
         with self.read_connection() as db:
             return [dict(r) for r in db.execute("""SELECT p.*,m.role,
@@ -233,17 +370,34 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
             return project
 
     def add_member(self, project_id, account_id, values):
-        member = {"member_id": uid("mem"), "project_id": project_id, **values}
+        job_title = str(values.get("job_title") or "").strip()[:60]
+        member = {"member_id": uid("mem"), "project_id": project_id, "job_title": job_title, **values}
+        member["job_title"] = job_title
         with self.connection() as db:
             self.require_member(db, project_id, account_id, manage=True)
             channel = db.execute("SELECT channel FROM projects WHERE project_id=?", (project_id,)).fetchone()[0]
             if channel == "reqflow" and not values.get("account_id"):
                 raise ProjectError("站内群成员需要使用已注册的 ReqFlow 账户。")
-            db.execute("INSERT INTO members(member_id,project_id,display_name,role,account_id) VALUES(?,?,?,?,?)",
-                       tuple(member[k] for k in ("member_id", "project_id", "display_name", "role", "account_id")))
+            db.execute("INSERT INTO members(member_id,project_id,display_name,role,account_id,job_title) VALUES(?,?,?,?,?,?)",
+                       tuple(member[k] for k in ("member_id", "project_id", "display_name", "role", "account_id", "job_title")))
             self._event(db, project_id, "member_added", "member:" + member["member_id"],
                         {"member_id": member["member_id"]})
         return member
+
+    def update_member(self, project_id, account_id, member_id, values):
+        with self.connection() as db:
+            self.require_member(db, project_id, account_id, manage=True)
+            row = db.execute("SELECT * FROM members WHERE project_id=? AND member_id=? AND active=1",
+                             (project_id, member_id)).fetchone()
+            if row is None:
+                raise ProjectError("成员不存在。", 404)
+            job_title = str(values.get("job_title", row["job_title"]) or "").strip()[:60]
+            display_name = str(values.get("display_name") or row["display_name"]).strip()[:120] or row["display_name"]
+            db.execute("UPDATE members SET display_name=?,job_title=? WHERE project_id=? AND member_id=?",
+                       (display_name, job_title, project_id, member_id))
+            self._event(db, project_id, "member_updated", "member-update:" + uid("m"),
+                        {"member_id": member_id, "job_title": job_title})
+            return dict(db.execute("SELECT * FROM members WHERE member_id=?", (member_id,)).fetchone())
 
     def bind_identity(self, project_id, account_id, member_id, tenant_key, external_user_id):
         with self.connection() as db:
@@ -393,11 +547,12 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
                             {"cutoff": run["cutoff"], "member_id": run["member_id"], "request": run["request"],
                              "recovered": True}, run["run_id"], "pending")
             # Upgrade outstanding v1 replies without needing to run the model again.
-            for run in db.execute("""SELECT * FROM runs WHERE status='succeeded' AND delivery_status='pending'
+            for run in db.execute("""SELECT * FROM runs WHERE status IN ('succeeded','partial') AND delivery_status='pending'
                 AND NOT EXISTS(SELECT 1 FROM project_outbox o WHERE o.run_id=runs.run_id)""").fetchall():
                 result = json.loads(run["result"])
-                self._queue_run_reply(db, run, "ReqFlow 讨论整理\n\n" + result["summary"] +
-                    ("\n请在「待审批」中查看并审核提案。" if result.get("change_set_id") else ""))
+                from .presentation import render_saved_result
+                self._queue_run_reply(db, run, render_saved_result(result),
+                                      f"partial:{run['attempt']}" if run["status"] == "partial" else "result")
             return [dict(r) for r in db.execute("SELECT * FROM runs WHERE status='queued' ORDER BY rowid")]
 
     def retry(self, project_id, account_id, run_id):
@@ -407,11 +562,11 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
             row = db.execute("SELECT * FROM runs WHERE project_id=? AND run_id=?", (project_id, run_id)).fetchone()
             if not row:
                 raise ProjectError("运行不存在。", 404)
-            if row["status"] == "failed":
+            if row["status"] in ("failed", "partial"):
                 db.execute("UPDATE runs SET status='queued',error=NULL,finished_at=NULL WHERE run_id=?", (run_id,))
                 db.execute("""UPDATE project_outbox SET status='cancelled',lease_token=NULL,lease_until=NULL
                     WHERE idempotency_key=? AND status IN ('pending','queued','sending')""",
-                           (f"run:{run_id}:failed:{row['attempt']}",))
+                           (f"run:{run_id}:{row['status']}:{row['attempt']}",))
                 self._event(db, project_id, "governance_requested", f"request:{run_id}:{row['attempt']}",
                             {"retry": True, "member_id": self.require_member(db, project_id, account_id)["member_id"]},
                             run_id, "pending")
@@ -517,6 +672,7 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
                        "members": [dict(r) for r in db.execute("SELECT member_id,display_name,role FROM members WHERE project_id=? AND active=1", (project_id,))],
                        "previous_cursor": cursor, "coverage": {"message_count": len(rows), "truncated": False,
                            "history_count": len(history), "history_truncated": historical_count > len(history)}}
+            context["approval_state"] = self._approval_state(db, project_id, context["state"])
             context["linked_progress"] = self._context_progress(db, project_id)
             context["review_feedback"] = self._review_feedback(db, project_id)
             channel = db.execute("SELECT channel FROM projects WHERE project_id=?", (project_id,)).fetchone()[0]
@@ -541,11 +697,13 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
         return call_id
 
     def finish_call(self, call_id, output=None, error=None, elapsed=0):
+        status = "partial" if error and output is not None else "failed" if error else "succeeded"
+        event = {"partial": "subtask_partial", "failed": "subtask_failed", "succeeded": "subtask_result"}[status]
         with self.connection() as db:
             db.execute("UPDATE agent_calls SET status=?,output=?,error=?,elapsed=? WHERE call_id=?",
-                       ("failed" if error else "succeeded", encode(output) if output else None, error, elapsed, call_id))
+                       (status, encode(output) if output is not None else None, error, elapsed, call_id))
             call = db.execute("SELECT c.*,r.project_id FROM agent_calls c JOIN runs r USING(run_id) WHERE call_id=?", (call_id,)).fetchone()
-            self._event(db, call["project_id"], "subtask_failed" if error else "subtask_result", f"call:{call_id}:result",
+            self._event(db, call["project_id"], event, f"call:{call_id}:result",
                         {"call_id": call_id, "role": call["role"], "output": output, "error": error,
                          "native_run_id": call["native_run_id"]}, call["run_id"])
 
@@ -571,7 +729,7 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
             db.execute("UPDATE project_events SET status='pending' WHERE run_id=? AND kind='governance_requested' AND status='processing'", (run_id,))
 
     def save_result(self, run_id, context, proposal: Proposal):
-        if context.get("knowledge_evidence", {}).get("workspace_sources"):
+        if context.get("workspace"):
             self.workspace_for_run(run_id, context["workspace"])
         allowed_sources = {m["message_id"] for m in [*context["messages"], *context.get("history_messages", [])]}
         if context["memory"]:
@@ -599,6 +757,8 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
                     if ref and ref not in known:
                         raise ProjectError("依赖端点没有对应的正式对象；未知端点必须标记为待确认。")
             items.append(item)
+        if context.get("analysis_warnings"):
+            return self._save_partial_result(run_id, context, proposal, items)
         snapshot = {"project_id": context["project_id"], "base_version": context["state"]["version"],
                     **proposal.model_dump(), "items": items}
         serialized = encode(snapshot)
@@ -638,6 +798,25 @@ class ProjectStore(GroupStore, ApprovalStore, ChannelStore, ChatStore, JournalSt
             self._publish_progress(db, context["project_id"], "analysis_completed", run_id)
             self._queue_wiki(db, context["project_id"], "discussion_memory_updated")
             return result
+
+    def _save_partial_result(self, run_id, context, proposal, items):
+        result = {**proposal.model_dump(), "items": items,
+                  "warnings": list(dict.fromkeys(context["analysis_warnings"])),
+                  "change_set_id": None, "change_set_status": None}
+        with self.connection() as db:
+            run = db.execute("SELECT * FROM runs WHERE run_id=? AND status='running'", (run_id,)).fetchone()
+            if run is None:
+                raise ProjectError("运行状态已改变。", 409)
+            db.execute("""UPDATE runs SET status='partial',result=?,context=?,finished_at=?,
+                delivery_status=CASE WHEN trigger_key LIKE 'im:%' THEN 'pending' ELSE NULL END WHERE run_id=?""",
+                       (encode(result), encode(context), time.time(), run_id))
+            db.execute("UPDATE project_events SET status='processed' WHERE run_id=? AND kind='governance_requested' AND status='processing'", (run_id,))
+            self._event(db, context["project_id"], "run_partial", f"partial:{run_id}:{run['attempt']}", result, run_id)
+            from .presentation import render_result
+            self._queue_run_reply(db, run, render_result(context, proposal, result), f"partial:{run['attempt']}")
+        # Partial analysis must not advance memory, publish shared progress or
+        # create an approvable change set before the missing analysis is retried.
+        return result
 
     def delivery(self, run_id, success, error=None):
         with self.connection() as db:

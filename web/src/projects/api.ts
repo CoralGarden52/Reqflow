@@ -1,4 +1,5 @@
 import { type ApiResult, projectRequest } from "../api";
+import { getProjectStrings } from "./i18n";
 
 export interface Project {
   project_id: string; name: string; description: string; role: string;
@@ -6,7 +7,7 @@ export interface Project {
   channel: "reqflow" | "feishu" | "archived";
   state_version: number; message_count?: number; pending_count?: number;
 }
-export interface Member { member_id: string; display_name: string; role: string; account_id: string | null; active?: number }
+export interface Member { member_id: string; display_name: string; role: string; account_id: string | null; active?: number; job_title?: string }
 export interface Identity { member_id: string; tenant_key: string; external_user_id: string }
 export interface ExternalChat { tenant_key: string; channel_id: string }
 export interface ProjectDetail extends Project {
@@ -21,11 +22,6 @@ export interface ProjectExecution {
   agent_id: string | null; native_run_id: string | null;
   tools: { type: string; tool_name?: string; preview?: string; ok?: boolean; error?: string }[];
 }
-export const roles: Record<string, string> = { owner: "负责人", manager: "管理员", member: "成员" };
-export const analysisRoles: Record<string, string> = { knowledge: "资料检索", requirement: "需求分析", dependency: "依赖分析", risk: "风险分析", main: "综合提案" };
-export const operations: Record<string, string> = { create: "新增", update: "更新", delete: "删除" };
-export const levels: Record<string, string> = { low: "低", medium: "中", high: "高", critical: "严重" };
-export const objectStatuses: Record<string, string> = { open: "待处理", pending: "待确认", in_progress: "进行中", blocked: "受阻", done: "已完成", closed: "已关闭", cancelled: "已取消", resolved: "已解决" };
 export interface InboxMessage {
   seq: number; message_id: string; external_message_id: string; tenant_key: string;
   channel_id: string; sender_id: string; sender_name: string; member_id: string | null;
@@ -67,6 +63,10 @@ export interface Run {
   context?: string | null; created_at: number; delivery_status: string | null; delivery_error: string | null;
   calls?: AgentCall[];
 }
+export interface RunResult {
+  summary: string; uncertainties: string[]; warnings?: string[]; items?: Item[];
+  change_set_id: string | null; change_set_status: string | null;
+}
 export interface AgentCall {
   call_id: string; role: string; status: string; input: string; output: string | null;
   error: string | null; elapsed: number | null;
@@ -81,8 +81,20 @@ export interface ProgressSnapshot {
   project_id: string; name: string; state_version: number; generated_at: number;
   counts: Record<string, number>; reason: string; objects_truncated: boolean;
   approved_objects: { object_id: string; kind: string; title: string; status: string; level?: string | null }[];
-  analysis: { summary: string; change_set_id: string | null; authority: string } | null;
+  analysis: { run_id: string; summary: string; change_set_id: string | null; authority: string } | null;
   member_report?: { summary: string; authority: string };
+  work_items?: { item_id: string; title: string; status: string; priority: string; start_date: string | null; due_date: string | null }[];
+  work_item_counts?: Record<string, number>;
+  work_items_truncated?: boolean;
+  query?: { query_id: string; question: string; requested_by_project: string };
+  answer?: { summary: string; source_refs: string[] };
+}
+export interface ProgressQuery {
+  query_id: string; source_project_id: string; target_project_id: string;
+  source_name: string; target_name: string; question: string;
+  status: "queued" | "summarizing" | "responding" | "answered" | "cancelled";
+  created_at: number; answered_at: number | null; progress_id: string | null;
+  response: ProgressSnapshot | null; delivery_status: string; delivery_error: string | null;
 }
 export interface ProgressFeed {
   own: ProgressSnapshot;
@@ -103,11 +115,19 @@ export interface StateObject { object_id: string; kind: string; content: Content
 export interface FeishuStatus { configured: boolean; connected: boolean; tenant_key: string; bot_identity_ready: boolean }
 export interface InboxPage { messages: InboxMessage[]; has_more: boolean; next_cursor: number }
 
+export class ProjectApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message); this.name = "ProjectApiError"; }
+}
+
 export async function result<T>(request: Promise<ApiResult<T>>): Promise<T> {
   const response = await request;
   if (!response.ok || response.data == null) {
     const detail = (response.data as { detail?: unknown } | null)?.detail;
-    throw new Error(typeof detail === "string" ? detail : `请求失败 (${response.status || "网络连接不可用"})`);
+    const s = getProjectStrings().common;
+    throw new ProjectApiError(
+      typeof detail === "string" ? detail : response.status ? s.requestFailed(response.status) : s.networkUnavailable,
+      response.status,
+    );
   }
   return response.data;
 }
@@ -115,11 +135,3 @@ export async function result<T>(request: Promise<ApiResult<T>>): Promise<T> {
 export function call<T>(path = "", method = "GET", body?: unknown) {
   return result(projectRequest<T>(`/api/projects${path}`, method, body));
 }
-
-export const kinds: Record<string, string> = {
-  requirement: "需求", decision: "决策", dependency: "依赖", risk: "风险", task: "任务", open_question: "待确认",
-};
-export const statuses: Record<string, string> = {
-  queued: "等待整理", running: "正在分析", succeeded: "已完成", failed: "失败", cancelled: "已取消",
-  pending_review: "待审批", applied: "已生效", partially_applied: "部分生效", rejected: "已驳回", stale: "已过期",
-};

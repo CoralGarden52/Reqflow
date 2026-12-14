@@ -370,8 +370,8 @@ class DeepAgent(Agent):
                 capture_tool_errors=True,
                 capture_user_corrections=True,
                 capture_success_patterns=False,
-                # Cheap prefilter still per-turn; LLM fall-through judge
-                # batches every 10 turns (or on_pre_compact). Same idea as
+                # Contextual LLM review batches every 10 turns (or on_pre_compact).
+                # Every correction goes through the reviewer. Same idea as
                 # extract_every_n_turns above.
                 judge_every_n_turns=10,
                 judge_min_seconds_between=60,

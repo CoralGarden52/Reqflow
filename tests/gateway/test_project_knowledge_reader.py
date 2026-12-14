@@ -111,13 +111,10 @@ async def test_repeated_unread_citation_still_fails_with_paths_and_elapsed(retri
         return next(responses)
 
     client.chat.completions.create = create
-    runner = GovernanceRunner(store, factory)
-    runner.call = AsyncMock()
     with pytest.raises(ProjectError, match="未实际读取") as error:
-        await runner.analyze(run_id, context)
+        await ProjectKnowledgeReader(store, factory).retrieve(run_id, context)
     assert sources[0]["path"] in str(error.value)
     assert len(requests) == 3
-    runner.call.assert_not_awaited()
     trace = store.get_run(pid, "owner", run_id)
     assert trace["calls"][0]["status"] == "failed"
     assert trace["calls"][0]["elapsed"] >= 0.02
@@ -137,6 +134,29 @@ async def test_invalid_structured_output_is_corrected(retrieval, invalid):
     client.chat.completions.create = create
     result = await ProjectKnowledgeReader(store, factory).retrieve(run_id, context)
     assert result["summary"] == "No relevant sources."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown", ["wiki:other-project:1", "index.md"])
+async def test_unknown_citation_is_corrected_using_current_sources(retrieval, unknown):
+    store, _, run_id, context, sources, client, factory = retrieval
+    source = sources[0]
+    responses = iter([completion(path="index.md"),
+                      completion(json.dumps({"summary": "The API supports SSO.", "source_refs": [unknown]})),
+                      completion(path=source["path"]),
+                      completion(json.dumps({"summary": "The API supports SSO.", "source_refs": [source["ref"]]}))])
+    requests = []
+
+    async def create(**kwargs):
+        requests.append(kwargs)
+        return next(responses)
+
+    client.chat.completions.create = create
+    result = await ProjectKnowledgeReader(store, factory).retrieve(run_id, context)
+    correction = requests[2]["messages"][-1]["content"]
+    assert unknown in correction and source["ref"] in correction
+    assert result["source_refs"] == [source["ref"]]
+    assert len(requests) == 4
 
 
 @pytest.mark.asyncio

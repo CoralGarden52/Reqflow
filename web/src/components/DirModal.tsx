@@ -3,6 +3,7 @@ import { IconClose } from "../icons";
 import { shortenPath } from "../lib/format";
 import { getState, saveSessions, setState, showToast, useAppState } from "../store";
 import { DirPicker } from "./DirPicker";
+import { ModalOverlay } from "./Dialog";
 
 /** Per-session working directory. Kept separate from the settings tab's default
  *  dir: this one only retargets the current (or next) chat. */
@@ -23,7 +24,7 @@ export function DirModal() {
     showToast(S.dir.setTo(shortenPath(dir)));
   };
   return (
-    <div className="dir-modal-overlay open" onClick={close}>
+    <ModalOverlay className="dir-modal-overlay open" label={S.dir.title} onClose={close}>
       <div className="dir-modal" onClick={(e) => e.stopPropagation()}>
         <h3>{S.dir.title}</h3>
         <p className="dm-desc">{S.dir.desc}</p>
@@ -37,8 +38,8 @@ export function DirModal() {
             <button className="dp-btn primary" onClick={save}>{S.common.save}</button>
           </div>
         </div>
-        <button className="pf-close" onClick={close}><IconClose /></button>
+        <button className="pf-close" aria-label={S.common.close} onClick={close}><IconClose /></button>
       </div>
-    </div>
+    </ModalOverlay>
   );
 }

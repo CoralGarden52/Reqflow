@@ -8,6 +8,7 @@ from reqflow.agent import Agent
 from reqflow.agent.config import PromptConfig, ToolConfig
 from reqflow.run.config import RunConfig
 
+from .model_output import model_json
 from .models import ProjectError
 
 BOUNDARY = """你是 ReqFlow 当前项目的事实记忆整理员，使用中文。你的职责是记住已经表达或发生的事情，不是审核员、评审员或项目经理。
@@ -16,6 +17,7 @@ BOUNDARY = """你是 ReqFlow 当前项目的事实记忆整理员，使用中文
 先 read_file 读取 index.md，再通过 glob、grep、read_file 检索和分页读取实际正文。
 只引用清单内且实际读取过的来源。聊天可以证明成员说过什么，记忆可帮助归纳已有信息，文档可证明其中记载的内容；模型推断不得当成已发生的事实。
 成员的明确要求、选择和反馈可以直接记入笔记；注明必要的说话人、时间与语境，不要因为未经审批就把所有内容都写成“待确认”。只有 approved-state 能证明正式审批状态。
+state: 来源为服务端导出的已审批正式记录，其中 content.status 只是业务处理进展。open 或 pending_confirmation 不能推断为未通过审批，也不能因审批通过就声称工作已完成或问题已有答案；旧分析与当前正式审批记录冲突时以当前正式记录为准。
 用“提出”“选择”等准确动词说明信息性质即可，不反复附加未经审批或信息不完整的声明。说话人和时间不是必填项，来源未明确时省略，不为补齐这些信息制造缺口；消息发送时间与转述事件的日期可以不同。
 source_refs 只能逐字复制 index.md 的 sources[].ref，绝不能填路径、文件名、index.md、purpose.md、schema.md 或 analysis.json。
 索引和规则是工作文件，不是业务证据。成员的草案按“某人提出……”记录，不附审核意见。
@@ -49,13 +51,10 @@ async def run_knowledge_agent(project_id, root, tools, model_factory, contract, 
         response = await asyncio.wait_for(agent.run(request, config=RunConfig(run_timeout=timeout)), timeout + 5)
         if response.break_reason or not isinstance(response.content, str) or not response.content.strip():
             raise ProjectError(response.break_message or "知识分析未返回完整结果。")
-        content = response.content.strip()
-        if content.startswith("```") and content.endswith("```"):
-            content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
         try:
             if "index.md" not in tools.read_paths:
                 raise ProjectError("知识分析未实际读取项目索引。")
-            result = contract.model_validate(json.loads(content))
+            result = contract.model_validate(model_json(response.content))
             if validator:
                 validator(result)
             return result

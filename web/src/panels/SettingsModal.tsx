@@ -7,6 +7,7 @@ import {
 import { openPasswordDialog } from "../components/ChangePasswordDialog";
 import { ChatMarkdown } from "../components/ChatMarkdown";
 import { DirPicker } from "../components/DirPicker";
+import { ModalOverlay } from "../components/Dialog";
 import { getStrings, LANGS, setLang, useStrings, type Strings } from "../i18n";
 import { IconClose, IconExpand } from "../icons";
 import { agoStr, lastQueryTs, shortenPath } from "../lib/format";
@@ -205,7 +206,7 @@ export function SettingsModal() {
   const archived = Object.entries(s.sessions).filter(([, sess]) => sess.archived);
   const close = () => setState({ settingsModal: { open: false }, profileForm: null, cronForm: null });
   return (
-    <div className="settings-overlay open" onClick={close}>
+    <ModalOverlay className="settings-overlay open" label={S.settings.title} onClose={close}>
       <div className="settings-modal" onClick={(e) => e.stopPropagation()}>
         <div className="settings-head">
           <h3>
@@ -216,7 +217,7 @@ export function SettingsModal() {
             {s.settingsTab === "profiles" && (
               <button className="settings-new-btn" onClick={() => setState({ profileForm: emptyProfileForm() })}>{S.common.newItem}</button>
             )}
-            <button className="ib" onClick={close}><IconClose /></button>
+            <button className="ib" aria-label={S.common.close} onClick={close}><IconClose /></button>
           </div>
         </div>
         <div className="plugins-tabs">
@@ -250,7 +251,7 @@ export function SettingsModal() {
           )}
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 }
 
@@ -507,7 +508,7 @@ function ProfileForm() {
              value={f.api_key} onChange={(e) => patch({ api_key: e.target.value })} />
       <div className="pf-section">{S.settings.tuning}</div>
       <div className="pf-row">
-        <input className="pf-input" placeholder="reasoning_effort（原样透传，如 max）" value={f.reasoning_effort} onChange={(e) => patch({ reasoning_effort: e.target.value })} />
+        <input className="pf-input" placeholder={S.settings.reasoningEffortPlaceholder} value={f.reasoning_effort} onChange={(e) => patch({ reasoning_effort: e.target.value })} />
         <input className="pf-input" type="number" placeholder="max_tokens" value={f.max_tokens} onChange={(e) => patch({ max_tokens: e.target.value })} />
       </div>
       <div className="pf-row">

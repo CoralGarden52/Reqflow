@@ -25,6 +25,8 @@ export interface ChannelsPayload {
 }
 type QrState = { id: string; png: string; expiresAt: number };
 
+const HIDDEN_IM_CHANNELS = new Set(["telegram", "discord", "slack"]);
+
 /** Web URL + IM how-to. Used by the settings tab and the `/assistant` page. */
 export function AssistantPanel() {
   const S = useStrings();
@@ -48,7 +50,7 @@ export function AssistantPanel() {
   if (!data) return <p className="muted">{S.common.loading}</p>;
 
   const web = data.catalog.find((c) => c.id === "web");
-  const im = data.catalog.filter((c) => c.id !== "web");
+  const im = data.catalog.filter((c) => c.id !== "web" && !HIDDEN_IM_CHANNELS.has(c.id));
   const how = openId ? data.catalog.find((c) => c.id === openId) : null;
 
   return (

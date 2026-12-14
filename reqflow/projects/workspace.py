@@ -54,16 +54,21 @@ class WorkspaceStore:
 
     @staticmethod
     def _migrate_workspaces(db):
+        from .execution_checkpoints import SCHEMA as CHECKPOINT_SCHEMA
+
         db.executescript(SCHEMA)
+        db.executescript(CHECKPOINT_SCHEMA)
         for table in ("project_workspaces", "project_executions"):
             if "network_access" not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN network_access INTEGER NOT NULL DEFAULT 0")
+        if "attempt_token" not in {row[1] for row in db.execute("PRAGMA table_info(project_executions)")}:
+            db.execute("ALTER TABLE project_executions ADD COLUMN attempt_token TEXT")
 
     def bind_workspace(self, project_id, account_id, path, network_access=False):
         with self.connection() as db:
             member = self.require_member(db, project_id, account_id, manage=True)
             resolved = directory(path) if path is not None else None
-            if db.execute("SELECT 1 FROM project_executions WHERE project_id=? AND status IN ('queued','running')",
+            if db.execute("SELECT 1 FROM project_executions WHERE project_id=? AND status IN ('queued','running','awaiting_repair')",
                           (project_id,)).fetchone():
                 raise ProjectError("项目执行期间不能更换或解除目录。", 409)
             if resolved is None:
@@ -115,35 +120,47 @@ class WorkspaceStore:
             _, path, network = self._execution_workspace(db, row["project_id"], account)
             if path != row["workspace_path"] or network != bool(row["network_access"]):
                 raise ProjectError("执行请求的项目目录已变化，请重新发起。", 409)
-            db.execute("UPDATE project_executions SET status='running' WHERE execution_id=?", (execution_id,))
+            token = uuid4().hex
+            db.execute("UPDATE project_executions SET status='running',attempt_token=? WHERE execution_id=?", (token, execution_id))
             context = dict(row)
+            context["attempt_token"] = token
             context["messages"] = [dict(r) for r in db.execute("""SELECT sender_name,content FROM
                 (SELECT seq,sender_name,content FROM inbox WHERE project_id=? AND seq<=(SELECT seq FROM inbox WHERE message_id=?)
                  ORDER BY seq DESC LIMIT 50) ORDER BY seq""", (row["project_id"], row["message_id"]))]
             context["state"] = self._state(db, row["project_id"])
+            checkpoint = db.execute("SELECT payload,release_sha FROM project_execution_checkpoints WHERE execution_id=?", (execution_id,)).fetchone()
+            if checkpoint is not None:
+                context["checkpoint"] = json.loads(checkpoint["payload"])
+                context["resume_release_sha"] = checkpoint["release_sha"]
             self._event(db, row["project_id"], "execution_started", execution_id + ":started", {"execution_id": execution_id})
             return context
 
-    def execution_tool(self, execution_id, payload):
+    def execution_tool(self, execution_id, payload, attempt_token=None):
         with self.connection() as db:
             row = db.execute("SELECT project_id FROM project_executions WHERE execution_id=? AND status='running'", (execution_id,)).fetchone()
             if row is None:
                 return
+            if attempt_token is not None:
+                self._assert_execution_attempt(db, execution_id, attempt_token)
             db.execute("INSERT INTO project_execution_tools(execution_id,payload,created_at) VALUES(?,?,?)",
                        (execution_id, json.dumps(payload, ensure_ascii=False), time.time()))
             self._event(db, row["project_id"], "execution_tool", "tool:" + uuid4().hex,
                         {"execution_id": execution_id, **payload})
 
-    def link_execution(self, execution_id, agent_id, native_run_id):
+    def link_execution(self, execution_id, agent_id, native_run_id, attempt_token=None):
         with self.connection() as db:
+            if attempt_token is not None:
+                self._assert_execution_attempt(db, execution_id, attempt_token)
             db.execute("UPDATE project_executions SET agent_id=?,native_run_id=? WHERE execution_id=?",
                        (agent_id, native_run_id, execution_id))
 
-    def finish_execution(self, execution_id, result=None, error=None):
+    def finish_execution(self, execution_id, result=None, error=None, attempt_token=None):
         with self.connection() as db:
-            row = db.execute("SELECT * FROM project_executions WHERE execution_id=? AND status IN ('queued','running')", (execution_id,)).fetchone()
+            row = db.execute("SELECT * FROM project_executions WHERE execution_id=? AND status IN ('queued','running','awaiting_repair')", (execution_id,)).fetchone()
             if row is None:
                 return
+            if attempt_token is not None and row["attempt_token"] != attempt_token:
+                raise ProjectError("stale execution cannot commit", 409)
             status = "failed" if error else "succeeded"
             db.execute("UPDATE project_executions SET status=?,result=?,error=?,finished_at=? WHERE execution_id=?",
                        (status, result, error, time.time(), execution_id))
@@ -155,6 +172,17 @@ class WorkspaceStore:
 
     def recover_executions(self):
         with self.connection() as db:
+            db.execute("""UPDATE project_executions SET status='awaiting_repair'
+                WHERE status='running' AND execution_id IN
+                (SELECT execution_id FROM project_execution_checkpoints WHERE repair_id IS NOT NULL)""")
+            # A checkpoint exists only for the opted-in repair executor. The
+            # journal is safe only if every started call was replay-safe.
+            safe = [row[0] for row in db.execute("""SELECT e.execution_id FROM project_executions e
+                JOIN project_execution_checkpoints c USING(execution_id)
+                WHERE e.status='running' AND c.resume_safe=1 AND c.repair_id IS NULL AND c.attempts<1""")]
+            for eid in safe:
+                db.execute("UPDATE project_executions SET status='queued' WHERE execution_id=?", (eid,))
+                db.execute("UPDATE project_execution_checkpoints SET attempts=attempts+1 WHERE execution_id=?", (eid,))
             running = [r[0] for r in db.execute("SELECT execution_id FROM project_executions WHERE status='running'")]
             queued = [dict(r) for r in db.execute("SELECT * FROM project_executions WHERE status='queued' ORDER BY created_at")]
         for eid in running:

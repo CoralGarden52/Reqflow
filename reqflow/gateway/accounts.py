@@ -194,6 +194,7 @@ class Account:
     # in a log, so "still initial" is the one thing worth nagging about.
     password_is_initial: bool
     has_password: bool
+    job_title: str = ""
 
     @property
     def is_admin(self) -> bool:
@@ -207,6 +208,7 @@ class Account:
             "password_is_initial": self.password_is_initial,
             "has_password": self.has_password,
             "is_admin": self.is_admin,
+            "job_title": self.job_title,
         }
 
 
@@ -402,6 +404,7 @@ class AccountStore:
             created_at=str(entry.get("created_at") or ""),
             password_is_initial=bool(entry.get("password_is_initial")),
             has_password=bool(entry.get("password")),
+            job_title=str(entry.get("job_title") or "").strip(),
         )
 
     def is_admin(self, user_id: str) -> bool:
@@ -410,6 +413,7 @@ class AccountStore:
 
     def create_account(
         self, user_id: str, password: Optional[str] = None, role: str = ROLE_USER,
+        job_title: str = "",
     ) -> str:
         """Add an account and return its password (generated when not given).
 
@@ -436,8 +440,23 @@ class AccountStore:
         self.set_password(user_id, secret, initial=generated)
         data = self._read()
         data["accounts"][user_id]["role"] = role
+        title = str(job_title or "").strip()[:60]
+        if title:
+            data["accounts"][user_id]["job_title"] = title
         self._write(data)
         return secret
+
+    def set_job_title(self, user_id: str, job_title: str) -> None:
+        data = self._read()
+        entry = data["accounts"].get(user_id)
+        if not isinstance(entry, dict):
+            raise ValueError(f"{user_id} does not exist")
+        title = str(job_title or "").strip()[:60]
+        if title:
+            entry["job_title"] = title
+        else:
+            entry.pop("job_title", None)
+        self._write(data)
 
     def delete_account(self, user_id: str) -> None:
         """Remove an account and sign its browsers out.

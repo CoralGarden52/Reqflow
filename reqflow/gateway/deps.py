@@ -18,6 +18,7 @@ from .services.router import MessageRouter
 # Global service instances — set in main.py lifespan
 agent_service: Optional[AgentService] = None
 project_service: Optional[Any] = None
+document_collaboration: Optional[Any] = None
 channel_manager: Optional[ChannelManager] = None
 message_router: Optional[MessageRouter] = None
 # PeerBridge relaying IM messages to this machine's live CLI sessions. On by

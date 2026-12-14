@@ -32,9 +32,9 @@ function putJson<T = any>(url: string, body: unknown) {
   return request<T>(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 }
 
-export async function projectRequest<T>(url: string, method = "GET", body?: unknown) {
+export async function projectRequest<T>(url: string, method = "GET", body?: unknown, timeoutMs = 15000) {
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 15000);
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await request<T>(url, { method, signal: controller.signal,
       ...(method === "GET" ? { cache: "no-store" as const } : {}),
@@ -91,8 +91,14 @@ export const loginApi = (username: string, password: string) =>
   postJson("/api/auth/login", { username, password });
 export const logoutApi = () => postJson("/api/auth/logout", {});
 export const fetchUsers = () => request("/api/auth/users");
-export const createUserApi = (username: string, password: string) =>
-  postJson("/api/auth/users", { username, password });
+export const createUserApi = (username: string, password: string, job_title = "") =>
+  postJson("/api/auth/users", { username, password, job_title });
+export const updateUserApi = (userId: string, job_title: string) =>
+  request(`/api/auth/users/${encodeURIComponent(userId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ job_title }),
+  });
 export const changeUserPasswordApi = (userId: string, password: string) =>
   postJson(`/api/auth/users/${encodeURIComponent(userId)}/password`, { password });
 export const deleteUserApi = (userId: string) =>

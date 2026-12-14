@@ -32,17 +32,35 @@ def public_text(text):
 
 
 def render_result(context, proposal, result):
-    text = f"ReqFlow 讨论整理（覆盖 {len(context['messages'])} 条消息）\n\n{result['summary']}"
+    partial = bool(result.get("warnings"))
+    title = "ReqFlow 讨论整理 · 部分完成" if partial else "ReqFlow 讨论整理"
+    text = f"{title}（覆盖 {len(context['messages'])} 条消息）\n\n{result['summary']}"
+    if partial:
+        text += "\n\n" + "\n".join(f"• {warning}" for warning in result["warnings"])
+        text += "\n已保留可用分析草稿，尚未生成待审批提案或推进讨论游标，请在 Web 重试补全。"
     if proposal.items:
-        text += "\n\n候选变更（尚未生效）："
+        text += "\n\n" + ("已保留的候选草稿（分析未完整）：" if partial else "候选变更（尚未生效）：")
         for item in proposal.items:
             title = item.after.title if item.after else next(
                 obj["content"]["title"] for obj in context["state"]["objects"]
                 if obj["object_id"] == item.target_ref)
             operation = {"create": "", "update": "更新", "delete": "删除"}[item.operation]
             text += f"\n• {operation}{KINDS[item.kind]}：{title}"
-        text += ("\n项目状态已改变，提案已过期，请重新整理。" if result["change_set_status"] == "stale" else
-                 "\n请由项目负责人或管理员在「待审批」中审核。")
+        if not partial:
+            text += ("\n项目状态已改变，提案已过期，请重新整理。" if result["change_set_status"] == "stale" else
+                     "\n请由项目负责人或管理员在「待审批」中审核。")
     if proposal.uncertainties:
         text += "\n\n待确认：\n" + "\n".join(f"• {q}" for q in proposal.uncertainties)
+    return public_text(text)
+
+
+def render_saved_result(result):
+    """Rebuild a delivery when the original outbox entry is unavailable."""
+    partial = bool(result.get("warnings"))
+    text = ("ReqFlow 讨论整理 · 部分完成" if partial else "ReqFlow 讨论整理") + "\n\n" + result["summary"]
+    if partial:
+        text += "\n\n" + "\n".join("• " + warning for warning in result["warnings"])
+        text += "\n已保留分析草稿，请在 Web 重试补全。讨论游标未推进，尚未生成待审批提案。"
+    elif result.get("change_set_id"):
+        text += "\n请在「待审批」中查看并审核提案。"
     return public_text(text)

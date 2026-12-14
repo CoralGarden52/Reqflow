@@ -60,38 +60,44 @@ class CollaborationStore:
     def save_work_item(self, project_id, account_id, payload, item_id=None):
         with self.connection() as db:
             member = self._collaborator(db, project_id, account_id)
-            assignee = payload["assignee"]
-            if assignee and not db.execute("SELECT 1 FROM members WHERE project_id=? AND member_id=? AND active=1",
-                                           (project_id, assignee)).fetchone():
-                raise ProjectError("负责人必须是本群的有效成员。")
-            now = time.time()
-            values = [payload[key] for key in ("title", "description", "status", "priority", "assignee", "start_date", "due_date")]
-            if item_id:
-                old = self._owned_row(db, "project_work_items", "item_id", project_id, item_id)
-                if payload["version"] != old["version"]:
-                    raise ProjectError("任务已被其他成员修改，请刷新后重试。", 409)
-                db.execute("""UPDATE project_work_items SET title=?,description=?,status=?,priority=?,assignee=?,
-                    start_date=?,due_date=?,updated_by=?,updated_at=?,version=version+1 WHERE item_id=?""",
-                           (*values, member["member_id"], now, item_id))
-            else:
-                item_id = "task_" + uuid4().hex
-                db.execute("""INSERT INTO project_work_items
-                    (item_id,project_id,title,description,status,priority,assignee,start_date,due_date,created_by,updated_by,created_at,updated_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (item_id, project_id, *values, member["member_id"], member["member_id"], now, now))
-            self._event(db, project_id, "work_item_saved", "work:" + uuid4().hex,
-                        {"item_id": item_id, "member_id": member["member_id"]})
-            return self._owned_row(db, "project_work_items", "item_id", project_id, item_id)
+            return self._save_work_item(db, project_id, member, payload, item_id)
+
+    def _save_work_item(self, db, project_id, member, payload, item_id=None):
+        assignee = payload["assignee"]
+        if assignee and not db.execute("SELECT 1 FROM members WHERE project_id=? AND member_id=? AND active=1",
+                                       (project_id, assignee)).fetchone():
+            raise ProjectError("负责人必须是本群的有效成员。")
+        now = time.time()
+        values = [payload[key] for key in ("title", "description", "status", "priority", "assignee", "start_date", "due_date")]
+        if item_id:
+            old = self._owned_row(db, "project_work_items", "item_id", project_id, item_id)
+            if payload["version"] != old["version"]:
+                raise ProjectError("任务已被其他成员修改，请刷新后重试。", 409)
+            db.execute("""UPDATE project_work_items SET title=?,description=?,status=?,priority=?,assignee=?,
+                start_date=?,due_date=?,updated_by=?,updated_at=?,version=version+1 WHERE item_id=?""",
+                       (*values, member["member_id"], now, item_id))
+        else:
+            item_id = "task_" + uuid4().hex
+            db.execute("""INSERT INTO project_work_items
+                (item_id,project_id,title,description,status,priority,assignee,start_date,due_date,created_by,updated_by,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (item_id, project_id, *values, member["member_id"], member["member_id"], now, now))
+        self._event(db, project_id, "work_item_saved", "work:" + uuid4().hex,
+                    {"item_id": item_id, "member_id": member["member_id"]})
+        return self._owned_row(db, "project_work_items", "item_id", project_id, item_id)
 
     def delete_work_item(self, project_id, account_id, item_id, version):
         with self.connection() as db:
             member = self._collaborator(db, project_id, account_id)
-            row = self._owned_row(db, "project_work_items", "item_id", project_id, item_id)
-            if row["version"] != version:
-                raise ProjectError("任务已变化，请刷新后重试。", 409)
-            db.execute("DELETE FROM project_work_items WHERE item_id=?", (item_id,))
-            self._event(db, project_id, "work_item_deleted", "work:" + uuid4().hex,
-                        {"item_id": item_id, "member_id": member["member_id"]})
-            return {"deleted": True}
+            return self._delete_work_item(db, project_id, member, item_id, version)
+
+    def _delete_work_item(self, db, project_id, member, item_id, version):
+        row = self._owned_row(db, "project_work_items", "item_id", project_id, item_id)
+        if row["version"] != version:
+            raise ProjectError("任务已变化，请刷新后重试。", 409)
+        db.execute("DELETE FROM project_work_items WHERE item_id=?", (item_id,))
+        self._event(db, project_id, "work_item_deleted", "work:" + uuid4().hex,
+                    {"item_id": item_id, "member_id": member["member_id"]})
+        return {"deleted": True}
 
     def notes(self, project_id, account_id):
         with self.read_connection() as db:
@@ -143,7 +149,8 @@ class CollaborationStore:
                 WHERE project_id=? AND member_id IS NOT NULL AND received_at>=?""", (project_id, since)))
             events = list(db.execute("""SELECT payload,created_at FROM project_events WHERE project_id=? AND created_at>=?
                 AND kind IN ('work_item_saved','work_item_deleted','note_saved','note_deleted',
-                             'document_uploaded','wiki_page_saved','template_applied')""", (project_id, since)))
+                             'document_uploaded','document_page_created','document_page_saved','document_page_restored',
+                             'document_comment_added','wiki_page_saved','template_applied')""", (project_id, since)))
             activity = {}
             daily = {}
             for stamp, member_id, kind in [*( (r["received_at"], r["member_id"], "messages") for r in messages),
@@ -162,7 +169,10 @@ class CollaborationStore:
             return {"tasks": counts, "total_tasks": sum(counts.values()),
                     "overdue": db.execute("""SELECT count(*) FROM project_work_items WHERE project_id=?
                         AND status!='done' AND due_date<?""", (project_id, today.isoformat())).fetchone()[0],
-                    "documents": db.execute("SELECT count(*) FROM project_documents WHERE project_id=?", (project_id,)).fetchone()[0],
+                    "documents": db.execute("""SELECT
+                        (SELECT count(*) FROM project_documents WHERE project_id=?) +
+                        (SELECT count(*) FROM project_document_pages WHERE project_id=? AND archived=0)""",
+                        (project_id, project_id)).fetchone()[0],
                     "wiki_pages": db.execute("SELECT count(*) FROM project_wiki_pages WHERE project_id=? AND archived=0", (project_id,)).fetchone()[0],
                     "active_members": len(activity), "messages": len(messages),
                     "members": sorted(members, key=lambda m: m["messages"] + m["contributions"], reverse=True),

@@ -1,5 +1,7 @@
 """Execute explicit group requests with the existing Agent tools and OS sandbox."""
+import asyncio
 import json
+from pathlib import Path
 
 from reqflow.agent.config import PromptConfig, SandboxConfig, ToolConfig
 from reqflow.run.config import RunConfig
@@ -22,12 +24,22 @@ INSTRUCTIONS = """你是 ReqFlow 项目开发助手，使用中文与群成员�
 
 
 class ProjectExecutor:
-    def __init__(self, store, model_factory=configured_model, timeout=900):
+    def __init__(self, store, model_factory=configured_model, timeout=900, *, repair_policy=None, route_releases=True):
+        from reqflow.selfrepair.config import configured_policy
+
         self.store = store
         self.model_factory = model_factory
         self.timeout = timeout
+        self.repair_policy = repair_policy if repair_policy is not None else configured_policy()
+        self.route_releases = route_releases
+        if self.repair_policy is not None and self.repair_policy.project_database != store.path.resolve():
+            raise ProjectError("源码修复策略必须绑定当前项目数据库。")
 
     async def execute(self, context):
+        if self.repair_policy is not None and self.route_releases:
+            from reqflow.selfrepair.executor import ReleaseExecutor
+
+            return await ReleaseExecutor(self.repair_policy, self.store, self.timeout).execute(context)
         reason = unsupported_reason()
         if reason:
             raise ProjectError("当前主机无法启用项目沙箱：" + reason)
@@ -54,15 +66,35 @@ class ProjectExecutor:
 
         def event(record):
             if record["type"] == "run.started" and record["agent_id"] == agent.agent_id:
-                self.store.link_execution(eid, record["agent_id"], record["run_id"])
+                self.store.link_execution(eid, record["agent_id"], record["run_id"], context.get("attempt_token"))
             if record["type"] in ("tool.started", "tool.completed", "subagent.created", "subagent.completed"):
-                self.store.execution_tool(eid, record)
+                self.store.execution_tool(eid, record, context.get("attempt_token"))
 
         agent._event_callback = event
+        repair_hooks = None
+        if self.repair_policy is not None:
+            from reqflow.selfrepair.hooks import SelfRepairHooks
+
+            repair_hooks = SelfRepairHooks(self.repair_policy, self.store, context,
+                                           runtime_root=Path(__file__).resolve().parents[2], parent_agent=agent)
+            agent.tool_input_guardrails.append(repair_hooks.input_guardrail())
+            repair_hooks.persist()
         message = json.dumps({"项目目录": path, "历史讨论": context["messages"],
                               "正式状态": context["state"], "本次执行请求": context["request"]}, ensure_ascii=False)
-        response = await agent.run(message, config=RunConfig(run_timeout=self.timeout, source=RunSource.gateway),
-                                   recall_query=context["request"])
+        if context.get("checkpoint") is not None:
+            message += "\n逻辑检查点（已完成步骤不重复执行，先核对当前文件状态，再继续未完成请求）：\n" + json.dumps(
+                context["checkpoint"], ensure_ascii=False)
+        try:
+            response = await agent.run(message, config=RunConfig(run_timeout=self.timeout, source=RunSource.gateway),
+                                       hooks=repair_hooks, recall_query=context["request"])
+        except (asyncio.CancelledError, Exception):
+            if repair_hooks is not None and repair_hooks.pending:
+                from reqflow.selfrepair.hooks import RepairPending
+
+                raise RepairPending(repair_hooks.pending) from None
+            raise
+        finally:
+            await model.close_client()
         if response.break_reason:
             raise ProjectError(response.break_message or "项目执行达到运行限制，请检查执行记录后继续。")
         if not isinstance(response.content, str) or not response.content.strip():

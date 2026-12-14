@@ -181,3 +181,9 @@ export const IconFolderPlus = () => (
     <path d="M3 4.5h3l1.2 1.5H13a1 1 0 011 1v4.5a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 11.5v-6A1 1 0 013 4.5z" />
   </S>
 );
+export const IconTrash = () => (
+  <S strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2.75 4.25h10.5M6 2.5h4M4.25 4.25l.6 8.2a1 1 0 001 .95h4.3a1 1 0 001-.95l.6-8.2" />
+    <path d="M6.75 6.75v4.25M9.25 6.75v4.25" />
+  </S>
+);

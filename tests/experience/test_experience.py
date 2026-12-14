@@ -276,8 +276,8 @@ class TestExperienceCaptureHooks(unittest.TestCase):
             "panda_data_process_raw",
         )
 
-    def test_on_agent_end_prefilter_remember_persists_without_llm(self):
-        """Explicit remember/rule phrasing should bypass the LLM classifier."""
+    def test_on_agent_end_explicit_rule_requires_llm_review(self):
+        """A directly stated rule is persisted only after contextual review."""
         hooks = self._make_hooks()
         agent = self._mock_agent()
         agent.run_input = "Remember: list directory before reading files."
@@ -286,12 +286,18 @@ class TestExperienceCaptureHooks(unittest.TestCase):
         prev_msg.role = "assistant"
         prev_msg.content = "I'll guess the filename directly."
         agent.working_memory.messages = [prev_msg]
-        agent.model.response = AsyncMock()
+        agent.model.response = AsyncMock(return_value=MagicMock(content=json.dumps([{
+            "turn_index": 0, "is_correction": True, "confidence": 0.95,
+            "category": "workflow", "scope": "cross_session",
+            "should_persist": True, "persist_target": "experience",
+            "rule": "list directory before reading files",
+            "why": "The user corrected filename guessing", "how_to_apply": "Before reading a project file",
+        }])))
 
         asyncio.run(hooks.on_agent_start(agent))
         asyncio.run(hooks.on_agent_end(agent, output="OK"))
 
-        agent.model.response.assert_not_called()
+        agent.model.response.assert_awaited_once()
         compiled_store = agent.workspace.get_compiled_experience_store()
         calls = compiled_store.write.call_args_list
         correction_calls = [c for c in calls if c[0][0].experience_type == "correction"]
@@ -302,8 +308,8 @@ class TestExperienceCaptureHooks(unittest.TestCase):
             correction_calls[0][0][0].content.lower(),
         )
 
-    def test_on_agent_end_prefilter_strong_negative_skips_persist_without_llm(self):
-        """Strong negative feedback without a rule is a correction signal, not a durable rule."""
+    def test_on_agent_end_rejection_is_reviewed_before_persistence(self):
+        """The reviewer decides whether a rejection contains a durable lesson."""
         hooks = self._make_hooks()
         agent = self._mock_agent()
         agent.run_input = "你犯错了，太蠢了。"
@@ -312,12 +318,17 @@ class TestExperienceCaptureHooks(unittest.TestCase):
         prev_msg.role = "assistant"
         prev_msg.content = "I already made the same mistake twice."
         agent.working_memory.messages = [prev_msg]
-        agent.model.response = AsyncMock()
+        agent.model.response = AsyncMock(return_value=MagicMock(content=json.dumps([{
+            "turn_index": 0, "is_correction": True, "confidence": 0.95,
+            "category": "rejection", "scope": "turn_only",
+            "should_persist": False, "persist_target": "none", "rule": "",
+            "why": "No reusable method was stated", "how_to_apply": "",
+        }])))
 
         asyncio.run(hooks.on_agent_start(agent))
         asyncio.run(hooks.on_agent_end(agent, output="..."))
 
-        agent.model.response.assert_not_called()
+        agent.model.response.assert_awaited_once()
         compiled_store = agent.workspace.get_compiled_experience_store()
         calls = compiled_store.write.call_args_list
         correction_calls = [c for c in calls if c[0][0].experience_type == "correction"]
@@ -506,7 +517,7 @@ class TestExperienceCaptureHooks(unittest.TestCase):
 
         # Verify the LLM classification prompt contains the PREVIOUS assistant text
         model_call = agent.model.response.call_args
-        prompt_content = model_call[0][0][0].content
+        prompt_content = "\n".join(message.content for message in model_call[0][0])
         self.assertIn("CSV parsing", prompt_content)
 
     def test_first_turn_skips_llm_classification(self):

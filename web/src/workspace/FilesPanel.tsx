@@ -12,6 +12,7 @@ export function FilesPanel({
   const S = useStrings();
   return (
     <>
+      {panel.open && <div className="files-backdrop" aria-hidden="true" onClick={() => panel.setOpen(false)} />}
       {panel.open && (
         <div className="files-resize" onMouseDown={panel.startResize} title={S.files.resizeHandle} />
       )}

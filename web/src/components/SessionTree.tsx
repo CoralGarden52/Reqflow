@@ -46,14 +46,14 @@ export function SessionTree() {
     return grouped;
   }, [s.rev, s.sidebarSearch]);
 
+  const remoteBusy = Object.entries(s.sessions).some(
+    ([id, sess]) => sess.running && !s.streams[id] && !s.goalRuns[id] && !s.commandRuns[id],
+  );
   useEffect(() => {
-    const remoteBusy = Object.entries(s.sessions).some(
-      ([id, sess]) => sess.running && !s.streams[id] && !s.goalRuns[id] && !s.commandRuns[id],
-    );
     if (!remoteBusy) return;
     const timer = window.setInterval(() => { void syncSessionStatus(); }, 2500);
     return () => window.clearInterval(timer);
-  }, [s.rev]);
+  }, [remoteBusy]);
 
   const pick = (id: string) => {
     switchTo(id);
@@ -74,6 +74,7 @@ export function SessionTree() {
           <div className="p-group" key={g.id}>
             <div className="p-head">
               <button type="button" className="p-caret" title={g.name}
+                      aria-expanded={!shut}
                       onClick={() => setCollapsed((c) => ({ ...c, [g.id]: !c[g.id] }))}>
                 {shut ? "▸" : "▾"}
               </button>
@@ -95,10 +96,10 @@ export function SessionTree() {
                 id, curSess: s.curSess, unread: session.unread, running: live,
               });
               return (
-              <div key={id} className={"s-item" + (id === s.curSess ? " active" : "")} onClick={() => pick(id)}>
-                <div className="s-main">
+              <div key={id} className={"s-item" + (id === s.curSess ? " active" : "")}>
+                <button type="button" className="s-main" onClick={() => pick(id)}>
                   <span className="ti">{session.title}</span>
-                </div>
+                </button>
                 {side === "busy" ? (
                   <span className="mt busy" title={S.chat.sessionBusy}><IconSpinner /></span>
                 ) : side === "unread" ? (

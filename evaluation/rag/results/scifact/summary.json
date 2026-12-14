@@ -1,0 +1,153 @@
+{
+  "created_at_utc": "2026-12-02T15:03:12.126085+00:00",
+  "dataset": {
+    "name": "BEIR SciFact",
+    "split": "test",
+    "url": "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip",
+    "archive_sha256": "536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165",
+    "corpus_documents": 5183,
+    "all_queries": 1109,
+    "test_queries": 300,
+    "qrels_count": 339,
+    "files": {
+      "scifact/corpus.jsonl": "dec31c8182f3d744c7d2c09423756fd1d17cbef75808db13ba01cc0aab4d1ac6",
+      "scifact/queries.jsonl": "8ff84a7c903f722981cd8d595c022660140c51867b27608a6d4910db86080313",
+      "scifact/qrels/test.tsv": "0864bb985e0ca2367ba217977e72004d549054b2b06666ed9d4825ac7c21284c"
+    }
+  },
+  "evaluated_queries": 300,
+  "chunks": 6323,
+  "embedding": {
+    "model": "BAAI/bge-m3",
+    "dimensions": 1024
+  },
+  "parameters": {
+    "chunk_tokens": 384,
+    "overlap_tokens": 64,
+    "tokenizer": "cl100k_base",
+    "candidates_per_route": 100,
+    "rrf_k": 60,
+    "title_prefix": true
+  },
+  "environment": {
+    "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "packages": {
+      "numpy": "2.5.5",
+      "rank-bm25": "0.2.2",
+      "openai": "3.41.0",
+      "tiktoken": "0.14.0",
+      "matplotlib": "3.11.2"
+    }
+  },
+  "code_sha256": {
+    "reqflow/retrieval/hybrid.py": "2e5ee17b4829f32437be811ba59c2e3df37c146fc0b7e0707bdbe9d73eee8cd7",
+    "reqflow/retrieval/embeddings.py": "c6940ed360806b28391201be0d5a9a34bfd4a349b80be6a4105f072df96d28f7",
+    "evaluation/rag/metrics.py": "3c3fd4fc10eaaf66bb28e0ab59c0cce4a15926c15202e3c050a1fc8c2d6b1ed5",
+    "evaluation/rag/run.py": "d26f3603c5820244dd62e474299ffdf33590f669d230ca2a11652905930a0f72"
+  },
+  "index_build_seconds": 2.0442169001325965,
+  "document_embeddings": {
+    "texts": 6323,
+    "unique_texts": 6323,
+    "cache_hits": 6323,
+    "api_batches": 0,
+    "api_seconds_sum": 0.0,
+    "wall_seconds": 8.124620100483298
+  },
+  "query_embeddings": {
+    "texts": 300,
+    "unique_texts": 300,
+    "cache_hits": 300,
+    "api_batches": 0,
+    "api_seconds_sum": 0.0,
+    "wall_seconds": 0.15630779974162579
+  },
+  "live_query_latency": {
+    "samples": 20,
+    "embedding_ms": {
+      "mean": 455.8709951583296,
+      "p50": 347.895750310272,
+      "p95": 826.3376249466096
+    },
+    "hybrid_e2e_ms": {
+      "mean": 472.48827014118433,
+      "p50": 371.79570039734244,
+      "p95": 838.4129906538878
+    }
+  },
+  "results": {
+    "bm25": {
+      "metrics": {
+        "Recall@1": 0.4927777777777778,
+        "Hit@1": 0.5066666666666667,
+        "Precision@1": 0.5066666666666667,
+        "Recall@5": 0.7044444444444444,
+        "Hit@5": 0.7266666666666667,
+        "Precision@5": 0.152,
+        "Recall@10": 0.7531666666666667,
+        "Hit@10": 0.7733333333333333,
+        "Precision@10": 0.08233333333333334,
+        "Recall@20": 0.8069999999999999,
+        "Hit@20": 0.8266666666666667,
+        "Precision@20": 0.044500000000000005,
+        "MRR@10": 0.5905714285714286,
+        "nDCG@10": 0.6263491686376502
+      },
+      "retrieval_ms": {
+        "mean": 17.26461596476535,
+        "p50": 15.210350044071674,
+        "p95": 32.472635200247176
+      },
+      "errors": 0
+    },
+    "dense": {
+      "metrics": {
+        "Recall@1": 0.4826111111111111,
+        "Hit@1": 0.5133333333333333,
+        "Precision@1": 0.5133333333333333,
+        "Recall@5": 0.7379444444444444,
+        "Hit@5": 0.76,
+        "Precision@5": 0.162,
+        "Recall@10": 0.7934444444444444,
+        "Hit@10": 0.81,
+        "Precision@10": 0.08900000000000001,
+        "Recall@20": 0.8368888888888889,
+        "Hit@20": 0.8466666666666667,
+        "Precision@20": 0.04716666666666667,
+        "MRR@10": 0.6166825396825396,
+        "nDCG@10": 0.6515071464379293
+      },
+      "retrieval_ms": {
+        "mean": 1.5629936940968037,
+        "p50": 1.4409003779292107,
+        "p95": 1.75230517052114
+      },
+      "errors": 0
+    },
+    "hybrid": {
+      "metrics": {
+        "Recall@1": 0.5175,
+        "Hit@1": 0.5366666666666666,
+        "Precision@1": 0.5366666666666666,
+        "Recall@5": 0.7385555555555555,
+        "Hit@5": 0.7633333333333333,
+        "Precision@5": 0.16,
+        "Recall@10": 0.7995,
+        "Hit@10": 0.8166666666666667,
+        "Precision@10": 0.08866666666666667,
+        "Recall@20": 0.8580555555555556,
+        "Hit@20": 0.87,
+        "Precision@20": 0.04816666666666667,
+        "MRR@10": 0.6364616402116402,
+        "nDCG@10": 0.6707568394051782
+      },
+      "retrieval_ms": {
+        "mean": 19.26905767371257,
+        "p50": 17.446750309318304,
+        "p95": 33.60255523584784
+      },
+      "errors": 0
+    }
+  }
+}

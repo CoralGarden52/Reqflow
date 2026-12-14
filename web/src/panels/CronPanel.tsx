@@ -33,7 +33,7 @@ function formFromJob(job: any): CronForm {
 
 async function save() {
   const f = getState().cronForm;
-  if (!f) return;
+  if (!f || getState().cronBusy) return;
   const S = getStrings();
   if (!f.prompt.trim() || !f.schedule.trim()) {
     showToast(S.cron.required, 2500);
@@ -47,12 +47,14 @@ async function save() {
     max_retries: parseInt(f.max_retries, 10) || 0,
   };
   if (!f.id) body.validate_run = f.validate_run;
+  setState({ cronBusy: "save" });
   const res = f.id
     ? await api.updateCronJobApi(f.id, body)
     : await api.createCronJobApi(body);
+  setState({ cronBusy: "" });
   if (!res.ok) { showToast((res.data as any)?.detail || S.common.saveFailed, 3000); return; }
   const validation = (res.data as any)?.validation_run;
-  setState({ cronForm: null });
+  if (getState().cronForm === f) setState({ cronForm: null });
   await loadCronJobs();
   if (validation) {
     showToast(validation.status === "ok"
@@ -67,15 +69,18 @@ async function polish() {
   const f = getState().cronForm;
   const S = getStrings();
   if (!f || !f.prompt.trim()) { showToast(S.cron.polishNeedsDraft); return; }
+  if (getState().cronBusy) return;
   setState({ cronBusy: "polish" });
   const { ok, data } = await api.polishPromptApi(f.prompt.trim());
   setState({ cronBusy: "" });
+  if (getState().cronForm !== f) return;
   if (!ok || !(data as any)?.prompt) { showToast((data as any)?.detail || S.cron.polishFailed, 3000); return; }
   patch({ prompt: (data as any).prompt });
   showToast(S.cron.polished);
 }
 
 async function act(id: string, kind: "pause" | "resume" | "trigger") {
+  if (getState().cronBusy) return;
   const S = getStrings();
   setState({ cronBusy: id + kind });
   const call = kind === "pause" ? api.pauseCronJobApi : kind === "resume" ? api.resumeCronJobApi : api.triggerCronJobApi;
@@ -197,29 +202,32 @@ function CronFormView() {
   const f = s.cronForm!;
   return (
     <div className="settings-form cron-form">
+      <fieldset className="cron-fields" disabled={s.cronBusy === "save"}>
       <h4>{f.id ? S.cron.editJob : S.cron.newJobTitle}</h4>
-      <input className="pf-input" placeholder={S.cron.namePlaceholder} value={f.name} onChange={(e) => patch({ name: e.target.value })} />
+      <input className="pf-input" aria-label={S.cron.namePlaceholder} placeholder={S.cron.namePlaceholder} value={f.name} onChange={(e) => patch({ name: e.target.value })} />
       <div className="cron-prompt-wrap">
         <textarea
           className="pf-input pf-textarea"
           rows={4}
+          aria-label={S.cron.promptPlaceholder}
           placeholder={S.cron.promptPlaceholder}
           value={f.prompt}
           onChange={(e) => patch({ prompt: e.target.value })}
         />
-        <button className="cron-act" disabled={s.cronBusy === "polish"} onClick={() => void polish()}>
+        <button className="cron-act" disabled={!!s.cronBusy} onClick={() => void polish()}>
           {s.cronBusy === "polish" ? S.cron.polishing : S.cron.polish}
         </button>
       </div>
       <input
         className="pf-input"
+        aria-label={S.cron.schedulePlaceholder}
         placeholder={S.cron.schedulePlaceholder}
         value={f.schedule}
         onChange={(e) => patch({ schedule: e.target.value })}
       />
       <div className="pf-row">
-        <input className="pf-input" type="number" placeholder={S.cron.timeoutPlaceholder} value={f.timeout_seconds} onChange={(e) => patch({ timeout_seconds: e.target.value })} />
-        <input className="pf-input" type="number" placeholder={S.cron.retriesPlaceholder} value={f.max_retries} onChange={(e) => patch({ max_retries: e.target.value })} />
+        <input className="pf-input" type="number" aria-label={S.cron.timeoutPlaceholder} placeholder={S.cron.timeoutPlaceholder} value={f.timeout_seconds} onChange={(e) => patch({ timeout_seconds: e.target.value })} />
+        <input className="pf-input" type="number" aria-label={S.cron.retriesPlaceholder} placeholder={S.cron.retriesPlaceholder} value={f.max_retries} onChange={(e) => patch({ max_retries: e.target.value })} />
       </div>
       {!f.id && (
         <label className="pf-check">
@@ -229,9 +237,10 @@ function CronFormView() {
       )}
       <div className="pf-actions">
         <button className="dp-btn" onClick={() => setState({ cronForm: null })}>{S.common.cancel}</button>
-        <button className="dp-btn primary" onClick={() => void save()}>{f.id ? S.common.save : S.common.create}</button>
+        <button className="dp-btn primary" disabled={!!s.cronBusy} onClick={() => void save()}>{f.id ? S.common.save : S.common.create}</button>
       </div>
-      <button className="pf-close" onClick={() => setState({ cronForm: null })}><IconClose /></button>
+      <button className="pf-close" aria-label={S.common.close} onClick={() => setState({ cronForm: null })}><IconClose /></button>
+      </fieldset>
     </div>
   );
 }

@@ -13,6 +13,7 @@ import { applyLang } from "./i18n";
 import { applyTheme, getState } from "./store";
 
 const ProjectsPage = lazy(() => import("./pages/ProjectsPage").then(module => ({ default: module.ProjectsPage })));
+const SharedDocumentPage = lazy(() => import("./projects/SharedDocumentPage"));
 
 /** Any 401 means the same thing — the session expired, or the gateway was
  *  restarted without one — and the same answer: the login page, remembering
@@ -57,6 +58,7 @@ export function App() {
           <Route path="/projects/:projectId" element={<Suspense fallback={null}><ProjectsPage /></Suspense>} />
         </Route>
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/shared/:token" element={<Suspense fallback={null}><SharedDocumentPage /></Suspense>} />
         <Route path="*" element={<Navigate to="/chat" replace />} />
       </Routes>
       <Toast />

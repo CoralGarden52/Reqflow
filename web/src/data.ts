@@ -65,7 +65,9 @@ export async function loadPrefs() {
 /** The account table. Admin-only server-side; a 403 just leaves it empty. */
 export async function loadUsers() {
   const { ok, data } = await api.fetchUsers();
-  setState({ users: ok && data ? data.users || [] : [] });
+  if (!ok || !data) return false;
+  setState({ users: data.users || [] });
+  return true;
 }
 
 export async function loadProfiles() {

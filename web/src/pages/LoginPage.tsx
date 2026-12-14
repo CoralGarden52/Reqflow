@@ -25,6 +25,8 @@ export function LoginPage() {
   const [params] = useSearchParams();
   const next = safeNext(params.get("next"));
   const [status, setStatus] = useState<Status | null>(null);
+  const [statusFailed, setStatusFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   // Kept as the status code plus whatever the server said, not as a finished
@@ -34,8 +36,12 @@ export function LoginPage() {
   const input = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    let active = true;
+    setStatusFailed(false);
     void (async () => {
-      const { data } = await api.fetchAuthStatus();
+      const { ok, data } = await api.fetchAuthStatus();
+      if (!active) return;
+      if (!ok || !data) { setStatusFailed(true); return; }
       const st = data as Status | null;
       setStatus(st);
       // Already in (or the gate is off): nothing to ask. Reaching this page
@@ -48,7 +54,8 @@ export function LoginPage() {
         input.current?.focus();
       }
     })();
-  }, []);
+    return () => { active = false; };
+  }, [nav, next, attempt]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -70,7 +77,12 @@ export function LoginPage() {
     : err.code === 401 ? S.login.wrongCredentials
     : (err.detail || S.login.failed);
 
-  if (status === null) return <div className="login-wrap" />;
+  if (status === null) return <div className="login-wrap"><div className="login-card">
+    <h1>ReqFlow</h1>
+    {statusFailed ? <><p className="login-error" role="alert">{S.login.statusFailed}</p>
+      <button className="dp-btn" onClick={() => setAttempt(value => value + 1)}>{S.login.retry}</button></>
+      : <p role="status">{S.common.loading}</p>}
+  </div></div>;
 
   // Nobody can sign in: the account was created with a password on first start,
   // so getting here means it was explicitly cleared. Say what fixes it instead
@@ -101,18 +113,21 @@ export function LoginPage() {
             The field would be here regardless: a password manager will not
             offer to save a credential it cannot see a username for. */}
         <input className="pf-input" type="text" autoComplete="username"
+               aria-label={S.login.username}
                placeholder={S.login.username}
                value={username} onChange={(e) => setUsername(e.target.value)} />
         <input
           ref={input}
           className="pf-input"
           type="password"
+          aria-label={S.login.password}
+          autoFocus
           autoComplete="current-password"
           placeholder={S.login.password}
           value={password}
           onChange={(e) => setPassword(e.target.value)}
         />
-        {!!errorText && <div className="login-error">{errorText}</div>}
+        {!!errorText && <div className="login-error" role="alert">{errorText}</div>}
         <button className="dp-btn primary login-submit" type="submit" disabled={busy || !password || !username}>
           {busy ? S.login.submitting : S.login.submit}
         </button>

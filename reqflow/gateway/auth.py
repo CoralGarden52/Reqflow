@@ -71,7 +71,7 @@ CLIENT_HEADER = "X-ReqFlow-Client"
 # Prefixes served without a credential. Matched as prefixes, so
 # `/webhook/feishu` and any future channel callback are covered by the one
 # entry.
-_OPEN_PREFIXES = ("/webhook/", "/assets/")
+_OPEN_PREFIXES = ("/webhook/", "/assets/", "/api/public-documents/", "/shared/")
 _OPEN_PATHS = (
     "/", "/health", "/api/health", "/docs", "/openapi.json", "/redoc",
     "/login", "/api/auth/status", "/api/auth/login", "/api/auth/logout",

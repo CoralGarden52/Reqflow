@@ -12,8 +12,10 @@ from reqflow.projects.models import (
     IdentityInput,
     ItemCommentInput,
     MemberCreate,
+    MemberUpdate,
     OrganizeInput,
     ProgressInput,
+    ProgressQueryInput,
     ProjectConnectionInput,
     ProjectCreate,
     ProjectRename,
@@ -65,9 +67,10 @@ async def feishu_status(svc: ProjectDependency):
 @router.post("/join")
 async def join_group(body: GroupJoin, request: Request, svc: ProjectDependency):
     owner = account(request)
-    if accounts.store().get_account(owner) is None:
+    acct = accounts.store().get_account(owner)
+    if acct is None:
         raise HTTPException(403, "请先注册并登录 ReqFlow 账户。")
-    return svc.store.join_group(owner, body.group_code)
+    return svc.store.join_group(owner, body.group_code, job_title=acct.job_title)
 
 
 @router.get("/{project_id}")
@@ -78,6 +81,18 @@ async def project_detail(project_id: str, request: Request, svc: ProjectDependen
 @router.patch("/{project_id}")
 async def rename_project(project_id: str, body: ProjectRename, request: Request, svc: ProjectDependency):
     return svc.store.rename_project(project_id, account(request), body.name)
+
+
+@router.delete("/{project_id}")
+async def delete_project(project_id: str, request: Request, svc: ProjectDependency):
+    owner = account(request)
+    if hasattr(svc, "delete_project"):
+        result = await svc.delete_project(project_id, owner)
+    else:
+        result = svc.store.delete_project(project_id, owner)
+    if deps.document_collaboration is not None:
+        await deps.document_collaboration.close_project_rooms(project_id)
+    return result
 
 
 @router.put("/{project_id}/workspace")
@@ -98,9 +113,19 @@ async def members(project_id: str, request: Request, svc: ProjectDependency):
 
 @router.post("/{project_id}/members", status_code=201)
 async def add_member(project_id: str, body: MemberCreate, request: Request, svc: ProjectDependency):
-    if body.account_id and accounts.store().get_account(body.account_id) is None:
-        raise HTTPException(400, "ReqFlow 账户不存在，请先在用户管理中创建。")
-    return svc.store.add_member(project_id, account(request), body.model_dump())
+    values = body.model_dump()
+    if body.account_id:
+        acct = accounts.store().get_account(body.account_id)
+        if acct is None:
+            raise HTTPException(400, "ReqFlow 账户不存在，请先在用户管理中创建。")
+        if not values.get("job_title") and acct.job_title:
+            values["job_title"] = acct.job_title
+    return svc.store.add_member(project_id, account(request), values)
+
+
+@router.patch("/{project_id}/members/{member_id}")
+async def update_member(project_id: str, member_id: str, body: MemberUpdate, request: Request, svc: ProjectDependency):
+    return svc.store.update_member(project_id, account(request), member_id, body.model_dump(exclude_unset=True))
 
 
 @router.put("/{project_id}/members/{member_id}/identities")
@@ -119,7 +144,7 @@ async def chat_invitees(project_id: str, request: Request, svc: ProjectDependenc
             "SELECT account_id FROM members WHERE project_id=? AND active=1", (project_id,))}
     query = search.strip().lower()
     user = accounts.store().get_account(query) if query and query not in existing else None
-    return {"users": [{"account_id": user.user_id}] if user else []}
+    return {"users": [{"account_id": user.user_id, **({"job_title": user.job_title} if user.job_title else {})}] if user else []}
 
 
 @router.delete("/{project_id}/members/{member_id}")
@@ -253,6 +278,17 @@ async def revoke_connection(project_id: str, connection_id: str, request: Reques
 @router.get("/{project_id}/progress")
 async def project_progress(project_id: str, request: Request, svc: ProjectDependency, after: int = Query(0, ge=0)):
     return svc.store.progress(project_id, account(request), after)
+
+
+@router.get("/{project_id}/progress/queries")
+async def project_progress_queries(project_id: str, request: Request, svc: ProjectDependency):
+    return {"queries": svc.store.progress_queries(project_id, account(request))}
+
+
+@router.post("/{project_id}/progress/queries", status_code=202)
+async def ask_project_progress(project_id: str, body: ProgressQueryInput, request: Request, svc: ProjectDependency):
+    return svc.store.ask_project_progress(project_id, account(request), body.target_project_id,
+                                        body.question, body.idempotency_key)
 
 
 @router.post("/{project_id}/progress", status_code=202)

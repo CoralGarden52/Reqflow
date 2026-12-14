@@ -72,7 +72,7 @@ async def test_bare_mention_reads_bound_source_before_governance_with_empty_appr
     client.chat.completions.create = create
     monkeypatch.setattr(OpenAIChat, "get_client", lambda _: client)
     runner = GovernanceRunner(store, lambda: OpenAIChat(id="test", api_key="test", max_tokens=2000, context_window=32768))
-    async def analyze_role(run_id, role, part):
+    async def analyze_role(run_id, role, part, warnings):
         return {"summary": "已实现健康检查，依据 " + part["knowledge_evidence"]["source_refs"][0], "items": [], "uncertainties": []}
 
     runner.call = AsyncMock(side_effect=analyze_role)
@@ -96,19 +96,58 @@ async def test_bare_mention_reads_bound_source_before_governance_with_empty_appr
 async def test_unread_code_cannot_be_cited(repository, monkeypatch):
     store, pid, _ = repository
     run = store.post_chat(pid, "owner", "@ReqFlow 说明代码", "ask")["run"]
-    answers = iter([completion(name="read_file", arguments={"file_path": "index.md"}),
-                    completion(json.dumps({"summary": "编造依据", "source_refs": ["code:app.py:invented"]}))])
+    invalid = completion(json.dumps({"summary": "编造依据", "source_refs": ["code:app.py:invented"]}))
+    answers = iter([completion(name="read_file", arguments={"file_path": "index.md"}), invalid, invalid])
+    requests = []
     client = MagicMock()
 
     async def create(**kwargs):
+        requests.append(kwargs)
         return next(answers)
 
     client.chat.completions.create = create
     monkeypatch.setattr(OpenAIChat, "get_client", lambda _: client)
     reader = ProjectKnowledgeReader(store, lambda: OpenAIChat(id="test", api_key="test", max_tokens=2000, context_window=32768))
-    with pytest.raises(ProjectError, match="上下文之外"):
+    with pytest.raises(ProjectError, match="自动修正 1 次后仍未通过校验.*来源标识无效"):
         await reader.retrieve(run["run_id"], store.begin_run(run["run_id"]))
-    assert store.get_run(pid, "owner", run["run_id"])["calls"][0]["status"] == "failed"
+    assert len(requests) == 3
+    trace = store.get_run(pid, "owner", run["run_id"])
+    assert trace["calls"][0]["status"] == "failed"
+    assert trace["calls"][0]["output"] is None
+
+
+@pytest.mark.asyncio
+async def test_history_code_citation_is_reread_after_repository_changes(repository, monkeypatch):
+    store, pid, root = repository
+    run = store.post_chat(pid, "owner", "@ReqFlow 说明代码", "ask")["run"]
+    context = store.begin_run(run["run_id"])
+    requests, refs = [], []
+    client = MagicMock()
+
+    async def create(**kwargs):
+        requests.append(kwargs)
+        step = len(requests)
+        if step in (1, 5):
+            return completion(name="read_file", arguments={"file_path": "index.md"})
+        if step in (2, 6):
+            return completion(name="read_project_file", arguments={"file_path": "app.py"})
+        if step == 4:
+            return completion(json.dumps({"summary": "Old code.", "source_refs": [refs[0]]}))
+        refs.append(json.loads(kwargs["messages"][-1]["content"])["ref"])
+        return completion(json.dumps({"summary": "Current code.", "source_refs": [refs[-1]]}))
+
+    client.chat.completions.create = create
+    monkeypatch.setattr(OpenAIChat, "get_client", lambda _: client)
+    reader = ProjectKnowledgeReader(store, lambda: OpenAIChat(id="test", api_key="test", max_tokens=2000, context_window=32768))
+    await reader.retrieve(run["run_id"], context)
+    (root / "app.py").write_text("def health():\n    return {'status': 'ready'}\n", encoding="utf-8")
+    result = await reader.retrieve(run["run_id"], context)
+    correction = requests[4]["messages"][-1]["content"]
+    assert refs[0] in correction
+    assert refs[0] != refs[1]
+    assert result["source_refs"] == [refs[1]]
+    assert [source["ref"] for source in result["workspace_sources"]] == [refs[1]]
+    assert len(requests) == 7
 
 
 @pytest.mark.asyncio

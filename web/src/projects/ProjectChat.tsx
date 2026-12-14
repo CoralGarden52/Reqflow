@@ -4,6 +4,7 @@ import { projectText } from "../lib/project-display.mjs";
 import { mentionsReqflow, mergeGroupMessages } from "../lib/project-chat.mjs";
 import { type ProjectSyncMode } from "../lib/project-sync.mjs";
 import { call, type GroupFeed, type GroupMessage, type GroupPostResult, type ProjectDetail, type ProjectExecution, type Run } from "./api";
+import { projectLocale, useProjectStrings } from "./i18n";
 import { GroupMembers } from "./GroupMembers";
 import { ProjectWorkspace } from "./ProjectWorkspace";
 
@@ -12,9 +13,11 @@ interface ProjectChatProps {
   onRuns: () => void; onReview: () => void; onExecutions: () => void; executions: ProjectExecution[];
   syncRevision: number; syncMode: ProjectSyncMode;
 }
-const time = (value: number) => new Date(value * 1000).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 
 export function ProjectChat({ project, runs, executions, onRefresh, onRuns, onReview, onExecutions, syncRevision, syncMode }: ProjectChatProps) {
+  const s = useProjectStrings();
+  const c = s.chat;
+  const time = (value: number) => new Date(value * 1000).toLocaleString(projectLocale(s.lang), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
   const [messages, setMessages] = useState<GroupMessage[]>([]);
   const [viewer, setViewer] = useState("");
   const [older, setOlder] = useState(false);
@@ -58,9 +61,9 @@ export function ProjectChat({ project, runs, executions, onRefresh, onRuns, onRe
       setAccessLost(false); setLoaded(true); setError("");
     } catch (e) {
       if (mounted.current) {
-        const message = e instanceof Error ? e.message : "群消息加载失败";
+        const message = e instanceof Error ? e.message : c.loadFailed;
         setError(message);
-        if (message.includes("访问或管理权限")) { setAccessLost(true); setMessages([]); newest.current = 0; }
+        if (message.includes("访问或管理权限") || /access|permission/i.test(message)) { setAccessLost(true); setMessages([]); newest.current = 0; }
       }
     } finally {
       inFlight.current = false;
@@ -109,7 +112,7 @@ export function ProjectChat({ project, runs, executions, onRefresh, onRuns, onRe
         if (organize) setRequestedRun(null);
         setMessages(previous => previous.filter(message => message.message_id !== localId));
         setText(previous => previous === "" ? content : previous);
-        setError(e instanceof Error ? e.message : "消息未发送，请重试");
+        setError(e instanceof Error ? e.message : c.sendFailed);
       }
     } finally { sendInFlight.current = false; if (mounted.current) setSending(false); }
   }
@@ -121,43 +124,43 @@ export function ProjectChat({ project, runs, executions, onRefresh, onRuns, onRe
       if (!mounted.current) return;
       sticky.current = false;
       setMessages(previous => mergeGroupMessages(previous, data.messages)); setOlder(data.has_more);
-    } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : "历史加载失败"); }
+    } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : c.historyFailed); }
     finally { if (mounted.current) setPaging(false); }
   }
   function keydown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); }
   }
   return <div className="project-group-shell">
-    <section className="project-conversation" aria-label="项目群聊">
+    <section className="project-conversation" aria-label={c.headerTitle}>
       <header className="group-chat-header"><div><h2>{project.name}</h2>
-        {syncMode === "polling" && <span className="group-sync" role="status" aria-label="同步状态">实时连接重试中</span>}</div>
-        <div className="project-actions"><button className="btn" onClick={onRuns}>整理记录</button><button className="btn" onClick={onExecutions}>项目执行</button><button className="btn" onClick={onReview}>待审批</button></div></header>
+        {syncMode === "polling" && <span className="group-sync" role="status" aria-label={c.syncAria}>{c.reconnecting}</span>}</div>
+        <div className="project-actions"><button className="btn" onClick={onRuns}>{c.runsBtn}</button><button className="btn" onClick={onExecutions}>{c.executionsBtn}</button><button className="btn" onClick={onReview}>{c.approvalsBtn}</button></div></header>
       {error && <div className="project-alert" role="alert">{error}</div>}
-      <div className="group-message-feed" ref={scroll} role="log" aria-label="群消息" aria-live="polite" aria-relevant="additions"
+      <div className="group-message-feed" ref={scroll} role="log" aria-label={c.messagesAria} aria-live="polite" aria-relevant="additions"
         onScroll={() => { const el = scroll.current; if (el) sticky.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100; }}>
-        {older && <button className="group-history btn" disabled={paging} onClick={() => void loadOlder()}>{paging ? "正在加载…" : "加载更早消息"}</button>}
-        {!loaded && !error && <p className="group-empty">正在加载群消息…</p>}
-        {loaded && !messages.length && !accessLost && <div className="group-welcome"><span className="group-avatar bot">R</span><h3>项目群已就绪</h3></div>}
+        {older && <button className="group-history btn" disabled={paging} onClick={() => void loadOlder()}>{paging ? c.loading : c.loadEarlier}</button>}
+        {!loaded && !error && <p className="group-empty">{c.loadingMessages}</p>}
+        {loaded && !messages.length && !accessLost && <div className="group-welcome"><span className="group-avatar bot">R</span><h3>{c.emptyReady}</h3></div>}
         {messages.map(message => message.kind === "system" ? <div className="group-system" key={message.message_id}>{projectText(message.content)}</div> :
           <article className={"group-message " + (message.kind === "assistant" ? "is-agent" : message.sender_id === viewer && message.source_channel === "reqflow" ? "is-self" : "")}
             key={message.message_id} data-message-id={message.message_id} aria-busy={!!message.pending}>
             <span className={"group-avatar " + (message.kind === "assistant" ? "bot" : "")}>{message.kind === "assistant" ? "R" : (message.display_name || message.sender_name).slice(0, 1).toUpperCase()}</span>
             <div className="group-message-main"><header><strong>{message.display_name || message.sender_name}</strong><time>{time(message.created_at)}</time></header>
               <div className="group-bubble">{message.kind === "assistant" ? <ProjectMarkdown text={message.content} /> : <p>{message.content}</p>}</div>
-              {message.run_id && <button className="group-run-link" onClick={onRuns}>查看分析过程 →</button>}
+              {message.run_id && <button className="group-run-link" onClick={onRuns}>{c.viewProcess}</button>}
             </div>
           </article>)}
       </div>
-      {working && <div className="group-working" role="status"><span />ReqFlow 正在整理…</div>}
-      {executing && <button type="button" className="group-working execution-progress" onClick={onExecutions}><span />ReqFlow 正在处理项目…</button>}
+      {working && <div className="group-working" role="status"><span />{c.analyzingBanner}</div>}
+      {executing && <button type="button" className="group-working execution-progress" onClick={onExecutions}><span />{c.executingBanner}</button>}
       <form className="group-composer" onSubmit={e => void send(e)}>
-        <textarea ref={input} aria-label="群聊消息" placeholder="发送消息…" maxLength={16000} rows={3}
+        <textarea ref={input} aria-label={c.inputLabel} placeholder={c.inputPlaceholder} maxLength={16000} rows={3}
           value={text} disabled={accessLost} onChange={e => setText(e.target.value)} onKeyDown={keydown} />
-        <footer><div className="group-compose-actions"><select aria-label="消息模式" value={mode} disabled={sending || accessLost} onChange={e => setMode(e.target.value as "discuss" | "execute")}>
-          <option value="discuss">讨论整理</option><option value="execute" disabled={!canExecute}>修改项目</option></select>
+        <footer><div className="group-compose-actions"><select aria-label={c.modeAria} value={mode} disabled={sending || accessLost} onChange={e => setMode(e.target.value as "discuss" | "execute")}>
+          <option value="discuss">{c.modeOrganize}</option><option value="execute" disabled={!canExecute}>{c.modeExecute}</option></select>
           <button type="button" className={"btn " + (mentionsReqflow(text) ? "is-mentioned" : "")} disabled={accessLost || mode === "execute"}
           onClick={() => { if (!mentionsReqflow(text)) setText(value => "@ReqFlow " + value); input.current?.focus(); }}>@ReqFlow</button>
-          </div><button className="btn primary" aria-busy={sending} disabled={!text.trim() || !viewer || sending || accessLost}>{mode === "execute" ? "执行修改" : "发送"}</button></footer>
+          </div><button className="btn primary" aria-busy={sending} disabled={!text.trim() || !viewer || sending || accessLost}>{mode === "execute" ? c.sendExecute : c.send}</button></footer>
       </form>
     </section>
     <div className="group-sidebar"><ProjectWorkspace project={project} onRefresh={onRefresh} /><GroupMembers project={project} onRefresh={onRefresh} /></div>

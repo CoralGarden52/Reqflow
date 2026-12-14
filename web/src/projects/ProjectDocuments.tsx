@@ -1,61 +1,89 @@
-import { useRef, useState } from "react";
-import { IconPlus, IconSearch } from "../icons";
-import { projectCall, uploadProjectDocument, type ProjectDocument } from "./collaboration-api";
+import { lazy, Suspense, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
+import { useSearchParams } from "react-router";
+import { Dialog } from "../components/Dialog";
+import { IconBook, IconPlus, IconSearch } from "../icons";
+import { projectCall } from "./collaboration-api";
+import { documentCall, documentTime, type DocumentSummary, type OnlineDocument } from "./document-api";
+import { useProjectStrings } from "./i18n";
 import { useCollaboration, useProjectAction } from "./useCollaboration";
+import "./documents.css";
 
-const states: Record<string, string> = { pending: "等待解析", processing: "正在解析", ready: "可读取", failed: "解析失败" };
-const fileSize = (bytes: number) => bytes < 1024 * 1024 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+const ProjectDocumentFiles = lazy(() => import("./ProjectDocumentFiles"));
+const ProjectDocumentSession = lazy(() => import("./ProjectDocumentSession").then(module => ({ default: module.ProjectDocumentSession })));
 
 export default function ProjectDocuments({ id, revision }: { id: string; revision: number }) {
-  const { data, error, refresh } = useCollaboration<{ documents: ProjectDocument[]; formats: string[]; max_size_mb: number }>(id, "/documents", revision);
+  const s = useProjectStrings();
+  const { data, error, refresh } = useCollaboration<{ pages: DocumentSummary[] }>(id, "/document-pages", revision);
   const action = useProjectAction(refresh);
-  const input = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState("");
-  const [output, setOutput] = useState("");
-  const [selected, setSelected] = useState<ProjectDocument | null>(null);
-  const [offset, setOffset] = useState(0);
-  const [uploading, setUploading] = useState("");
-  async function read(document: ProjectDocument, line = 0) {
-    await action.act(async () => {
-      const result = await projectCall<{ output: string }>(id, `/library/query?action=read&path=${encodeURIComponent(`raw/sources/${document.document_id}.extracted.md`)}&offset=${line}&limit=150`);
-      setSelected(document); setOffset(line); setOutput(result.output);
-    });
+  const [params, setParams] = useSearchParams();
+  const [view, setView] = useState<"pages" | "files">("pages");
+  const [search, setSearch] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [title, setTitle] = useState("");
+  const [dragged, setDragged] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const pages = data?.pages ?? [];
+  const visible = pages.filter(page => page.title.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+  const activeId = params.get("doc") ?? pages[0]?.page_id;
+  function select(pageId: string | null) {
+    setParams(previous => { const next = new URLSearchParams(previous); if (pageId) next.set("doc", pageId); else next.delete("doc"); return next; }, { replace: true });
   }
-  return <section className="collab-suite"><div className="collab-toolbar"><div><h2>项目文档</h2><span className="collab-meta">PDF、TXT、Markdown、Office 等格式{data ? `，单份最多 ${data.max_size_mb} MB` : ""}</span></div>
-    <button className="btn primary" disabled={action.busy} onClick={() => input.current?.click()}><IconPlus />{uploading || "上传文档"}</button>
-    <input type="file" hidden ref={input} multiple accept={data?.formats.join(",")} aria-label="上传项目文档" onChange={e => {
-      const files = Array.from(e.target.files ?? []); e.target.value = "";
-      if (!files.length) return;
-      void action.act(async () => {
-        const failures = [];
-        for (const [index, file] of files.entries()) {
-          setUploading(`上传 ${index + 1}/${files.length}`);
-          try { await uploadProjectDocument(id, file); }
-          catch (error) { failures.push(`${file.name}：${error instanceof Error ? error.message : "上传失败"}`); }
-        }
-        setUploading(""); await refresh();
-        if (failures.length) throw new Error(failures.join("；"));
-      });
-    }} /></div>
+  function descendants(pageId: string) {
+    const result = new Set<string>();
+    const pending = [pageId];
+    while (pending.length) {
+      const parent = pending.pop()!;
+      for (const child of pages) if (child.parent_page_id === parent && !result.has(child.page_id)) {
+        result.add(child.page_id); pending.push(child.page_id);
+      }
+    }
+    return result;
+  }
+  function moveDocument(sourceId: string, parentId: string | null) {
+    if (parentId && (parentId === sourceId || descendants(sourceId).has(parentId))) return;
+    void action.act(async () => { await documentCall(id, sourceId, "/move", "POST", { parent_page_id: parentId }); setDragged(null); setDropTarget(null); });
+  }
+  function renderPage(page: DocumentSummary, depth: number): ReactNode {
+    const childPages = pages.filter(item => item.parent_page_id === page.page_id);
+    const excluded = descendants(page.page_id);
+    return <div key={page.page_id} className={`document-tree-entry${dropTarget === page.page_id ? " drop-target" : ""}`} style={{ "--tree-depth": depth } as CSSProperties}
+      onDragOver={event => { if (dragged) { event.preventDefault(); setDropTarget(page.page_id); } }}
+      onDrop={event => { event.preventDefault(); event.stopPropagation(); const source = event.dataTransfer.getData("text/plain") || dragged; if (source) moveDocument(source, page.page_id); }}>
+      <div className="document-tree-row"><button type="button" draggable={page.can_manage} className={page.page_id === activeId ? "active" : ""} aria-current={page.page_id === activeId ? "page" : undefined}
+        onDragStart={event => { setDragged(page.page_id); event.dataTransfer.setData("text/plain", page.page_id); event.dataTransfer.effectAllowed = "move"; }}
+        onDragEnd={() => { setDragged(null); setDropTarget(null); }} onClick={() => select(page.page_id)}>
+        <IconBook /><div><strong>{page.title}</strong><span>{documentTime(page.updated_at, s.lang)}{page.open_comments > 0 ? ` · ${s.documents.commentsCount(page.open_comments)}` : ""}</span></div>
+      </button>
+      {page.can_manage && <select aria-label={s.documents.moveAria(page.title)} value="" onChange={event => moveDocument(page.page_id, event.target.value === "__root__" ? null : event.target.value || null)}><option value="">{s.documents.moveOption}</option><option value="__root__">{s.documents.rootOption}</option>
+        {pages.filter(item => item.page_id !== page.page_id && !excluded.has(item.page_id)).map(item => <option value={item.page_id} key={item.page_id}>{item.title}</option>)}
+      </select>}</div>
+      {childPages.map(child => renderPage(child, depth + 1))}
+    </div>;
+  }
+  return <section className="document-hub"><header className="document-hub-header"><div><h2>{s.documents.hubTitle}</h2></div>
+    <button type="button" className="btn primary" onClick={() => { setTitle(""); setCreating(true); }}><IconPlus />{s.documents.newDocBtn}</button></header>
+    <nav className="document-view-tabs" aria-label={s.documents.docTypesAria}><button type="button" aria-pressed={view === "pages"} onClick={() => setView("pages")}>{s.documents.onlineDocsTab}{data && <span>{pages.length}</span>}</button>
+      <button type="button" aria-pressed={view === "files"} onClick={() => setView("files")}>{s.documents.uploadedFilesTab}</button></nav>
     {(error || action.error) && <p role="alert" className="project-alert">{error || action.error}</p>}
-    <form className="project-search" onSubmit={e => { e.preventDefault(); void action.act(async () => {
-      const result = await projectCall<{ output: string }>(id, `/library/query?action=grep&q=${encodeURIComponent(query)}`);
-      setSelected(null); setOutput(result.output);
-    }); }}><label className="work-search"><IconSearch /><input required aria-label="搜索项目文档和 Wiki" placeholder="搜索项目文档和 Wiki" value={query} onChange={e => setQuery(e.target.value)} /></label><button className="btn" disabled={action.busy}>全文搜索</button>
-      <button type="button" className="btn" disabled={action.busy} onClick={() => void action.act(async () => {
-        const result = await projectCall<{ output: string }>(id, "/library/query?action=glob&q=**%2F*.md"); setSelected(null); setOutput(result.output);
-      })}>浏览知识文件</button></form>
-    {data?.documents.length === 0 && <p className="collab-empty">上传本项目的需求、方案或调研资料。解析后可检索正文，并自动整理到 Wiki。</p>}
-    <div className="collab-documents">{data?.documents.map(document => <article className="collab-document" key={document.document_id}>
-      <span className="document-format">{document.extension.slice(1).toUpperCase()}</span><div><strong>{document.name}</strong><p>{fileSize(document.size)} <span className={`project-badge status-${document.status}`}>{states[document.status]}</span></p>
-        {document.error && <p className="project-error">{document.error}</p>}</div><div className="project-actions">
-        {document.status === "ready" && <button className="btn" onClick={() => void read(document)}>读取</button>}
-        {document.status === "failed" && <button className="btn" disabled={action.busy} onClick={() => void action.act(() => projectCall(id, `/documents/${document.document_id}/retry`, "POST", {}))}>重试解析</button>}
-        <a className="btn" href={`/api/projects/${id}/documents/${document.document_id}/download`}>下载</a>
-        <button className="btn danger" disabled={action.busy} onClick={() => { if (!window.confirm(`删除「${document.name}」？引用它的 Wiki 将标记为待更新。`)) return;
-          void action.act(async () => { await projectCall(id, `/documents/${document.document_id}`, "DELETE"); if (selected?.document_id === document.document_id) { setSelected(null); setOutput(""); } }); }}>删除</button></div></article>)}</div>
-    {output && <section className="collab-panel"><div className="collab-toolbar"><h3>{selected?.name ?? "检索结果"}</h3><button className="btn" onClick={() => { setSelected(null); setOutput(""); }}>关闭结果</button></div>
-      <pre className="library-output">{output}</pre>{selected && <div className="project-actions"><button className="btn" disabled={offset === 0 || action.busy} onClick={() => void read(selected, Math.max(0, offset - 150))}>上一页</button>
-        <span className="collab-meta">第 {offset + 1}–{offset + 150} 行</span><button className="btn" disabled={action.busy} onClick={() => void read(selected, offset + 150)}>下一页</button></div>}</section>}
+    {view === "files" ? <Suspense fallback={<p>{s.documents.loadingFiles}</p>}><ProjectDocumentFiles id={id} revision={revision} /></Suspense>
+      : <div className="document-layout"><aside className="document-library"><label className="document-search"><IconSearch /><input aria-label={s.documents.searchAria} placeholder={s.documents.searchPlaceholder} value={search} onChange={event => setSearch(event.target.value)} /></label>
+        <div className="document-list-heading"><span>{s.documents.hubTitle}</span><span>{visible.length}</span></div>
+        {!data && !error && <p className="collab-meta">{s.documents.loadingDocs}</p>}
+        {data && !visible.length && <p className="document-list-empty">{search ? s.documents.noMatchingDocs : s.documents.noOnlineDocs}</p>}
+        <nav className={`document-page-list${dragged ? " is-dragging" : ""}`} aria-label={s.documents.treeAria}
+          onDragOver={event => { if (dragged) { event.preventDefault(); setDropTarget("root"); } }}
+          onDrop={event => { event.preventDefault(); if (dropTarget === "root") moveDocument(event.dataTransfer.getData("text/plain") || dragged!, null); }}>
+          {search ? visible.map(page => renderPage(page, 0)) : pages.filter(page => !page.parent_page_id || !pages.some(candidate => candidate.page_id === page.parent_page_id)).map(page => renderPage(page, 0))}
+          {dragged && <div className={`document-tree-root-drop${dropTarget === "root" ? " active" : ""}`} onDragOver={event => { event.preventDefault(); setDropTarget("root"); }} onDrop={event => { event.preventDefault(); event.stopPropagation(); moveDocument(event.dataTransfer.getData("text/plain") || dragged, null); }}>{s.documents.moveToRoot}</div>}
+        </nav>
+      </aside>{activeId ? <Suspense fallback={<p className="document-loading">{s.documents.openingDoc}</p>}><ProjectDocumentSession key={`${id}:${activeId}`} id={id} pageId={activeId} revision={revision} onSelect={select} onRefresh={refresh} /></Suspense>
+        : <div className="document-welcome"><span className="document-welcome-icon"><IconBook /></span><h3>{s.documents.welcomeTitle}</h3><button type="button" className="btn primary" onClick={() => { setTitle(""); setCreating(true); }}><IconPlus />{s.documents.createFirstBtn}</button></div>}
+      </div>}
+    {creating && <Dialog title={s.documents.createModalTitle} busy={action.busy} onClose={() => setCreating(false)}><form className="project-form" onSubmit={event => { event.preventDefault(); void action.act(async () => {
+      const created = await projectCall<OnlineDocument>(id, "/document-pages", "POST", { title, content: "" });
+      setCreating(false); setView("pages"); select(created.page_id);
+    }); }}><label>{s.documents.docTitleLabel}<input aria-label={s.documents.docTitleAria} required maxLength={200} autoFocus placeholder={s.documents.docTitlePlaceholder} value={title} onChange={event => setTitle(event.target.value)} /></label>
+      {action.error && <p className="project-error" role="alert">{action.error}</p>}<button className="btn primary" disabled={action.busy || !title.trim()}>{s.documents.createDocBtn}</button></form></Dialog>}
   </section>;
 }

@@ -190,7 +190,7 @@ async def test_native_query_reads_persistent_knowledge_then_sources_and_keeps_ci
         return next(answers)
     client.chat.completions.create = create
     monkeypatch.setattr(OpenAIChat, "get_client", lambda _: client)
-    result = await WikiQueryRunner(w.store, lambda: OpenAIChat(id="test", api_key="test", max_tokens=4000, context_window=32768)).answer(query)
+    result = await WikiQueryRunner(w.store, lambda: OpenAIChat(id="test", api_key="test", max_tokens=4000, context_window=32768), embedding_factory=lambda path: None).answer(query)
     w.store.finish_wiki_query(query, result)
     history = ProjectStore(w.store.path).wiki_queries(w.pid, "owner")
     assert history[0]["status"] == "succeeded" and len(history[0]["citations"]) == 2
@@ -220,7 +220,7 @@ async def test_native_query_repairs_invalid_json_or_refs_before_persisting(knowl
         return next(responses)
     client.chat.completions.create = create
     monkeypatch.setattr(OpenAIChat, "get_client", lambda _: client)
-    answer = await WikiQueryRunner(w.store, lambda: OpenAIChat(id="test", api_key="test", context_window=32768)).answer(query)
+    answer = await WikiQueryRunner(w.store, lambda: OpenAIChat(id="test", api_key="test", context_window=32768), embedding_factory=lambda path: None).answer(query)
     assert answer.source_refs == [ref] and len(requests) == 4
     assert any("校验错误" in str(message.get("content")) for message in requests[-1]["messages"])
     assert requests[0]["messages"][0]["content"] == requests[-1]["messages"][0]["content"]

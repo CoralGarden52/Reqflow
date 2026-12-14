@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from .journal import encode
 from .models import ProjectError
+from .progress_queries import SCHEMA as QUERY_SCHEMA, ProgressQueryStore
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS project_connections (
@@ -24,10 +25,10 @@ CREATE TABLE IF NOT EXISTS project_progress_receipts (
  source_project_id TEXT NOT NULL REFERENCES projects, connection_id TEXT NOT NULL REFERENCES project_connections,
  progress_id TEXT NOT NULL REFERENCES project_progress, received_at REAL NOT NULL,
  UNIQUE(project_id,connection_id,progress_id));
-"""
+""" + QUERY_SCHEMA
 
 
-class CommunicationStore:
+class CommunicationStore(ProgressQueryStore):
     @staticmethod
     def _same_channel(db, project_a, project_b):
         channels = [r[0] for r in db.execute("SELECT channel FROM projects WHERE project_id IN (?,?)", (project_a, project_b))]
@@ -39,8 +40,9 @@ class CommunicationStore:
             raise ProjectError("不能与项目自身建立连接。")
         with self.connection() as db:
             member = self.require_member(db, project_id, account_id, manage=True)
-            if not db.execute("SELECT 1 FROM projects WHERE project_id=?", (target_project_id,)).fetchone():
-                raise ProjectError("目标项目不存在。", 404)
+            target_project_id = self._resolve_progress_project(db, target_project_id)
+            if project_id == target_project_id:
+                raise ProjectError("不能与项目自身建立连接。")
             self._same_channel(db, project_id, target_project_id)
             a, b = sorted((project_id, target_project_id))
             existing = db.execute("""SELECT * FROM project_connections WHERE project_a=? AND project_b=?
@@ -96,6 +98,8 @@ class CommunicationStore:
                        (time.time(), connection_id))
             db.execute("""UPDATE project_outbox SET status='cancelled',lease_token=NULL,lease_until=NULL
                 WHERE connection_id=? AND status NOT IN ('sent','dead','cancelled')""", (connection_id,))
+            db.execute("""UPDATE project_progress_queries SET status='cancelled'
+                WHERE connection_id=? AND status IN ('queued','summarizing','responding')""", (connection_id,))
             for pid in (row["project_a"], row["project_b"]):
                 self._event(db, pid, "connection_revoked", f"connection:{connection_id}:revoked", {"connection_id": connection_id})
             return {"status": "revoked", "connection_id": connection_id}
@@ -128,9 +132,20 @@ class CommunicationStore:
             result = json.loads(run["result"])
             analysis = {"run_id": run["run_id"], "summary": result["summary"], "finished_at": run["finished_at"],
                         "authority": "analysis_only", "change_set_id": result.get("change_set_id")}
-        return {"project_id": project_id, "name": project["name"], "state_version": project["state_version"],
+        tasks = [dict(row) for row in db.execute("""SELECT item_id,title,status,priority,start_date,due_date
+            FROM project_work_items WHERE project_id=? ORDER BY updated_at DESC,item_id LIMIT 100""", (project_id,))]
+        task_counts = {row["status"]: row["total"] for row in db.execute("""SELECT status,count(*) AS total
+            FROM project_work_items WHERE project_id=? GROUP BY status""", (project_id,))}
+        report = db.execute("""SELECT snapshot FROM project_progress WHERE project_id=?
+            AND json_type(snapshot,'$.member_report')='object' ORDER BY rowid DESC LIMIT 1""", (project_id,)).fetchone()
+        snapshot = {"project_id": project_id, "name": project["name"], "state_version": project["state_version"],
                 "reason": reason, "run_id": run_id, "generated_at": time.time(), "counts": counts,
-                "approved_objects": objects, "objects_truncated": sum(counts.values()) > len(objects), "analysis": analysis}
+                "approved_objects": objects, "objects_truncated": sum(counts.values()) > len(objects), "analysis": analysis,
+                "work_items": tasks, "work_item_counts": task_counts,
+                "work_items_truncated": sum(task_counts.values()) > len(tasks)}
+        if report:
+            snapshot["member_report"] = json.loads(report["snapshot"])["member_report"]
+        return snapshot
 
     def _publish_progress(self, db, project_id, reason, run_id=None, key=None, report=None):
         key = key or f"{reason}:{run_id or uuid4().hex}"
@@ -218,15 +233,23 @@ class CommunicationStore:
                 self._same_channel(db, source_project_id, target_project_id)
             except ProjectError:
                 return False
-            progress = db.execute("SELECT * FROM project_progress WHERE progress_id=? AND project_id=?",
-                                  (target["progress_id"], row["project_id"])).fetchone()
-            if progress is None:
+            link = self._connection(db, source_project_id, row["connection_id"])
+            if target_project_id not in (link["project_a"], link["project_b"]) or target_project_id == source_project_id:
                 return False
-            db.execute("""INSERT OR IGNORE INTO project_progress_receipts
-                (project_id,source_project_id,connection_id,progress_id,received_at) VALUES(?,?,?,?,?)""",
-                (target_project_id, row["project_id"], row["connection_id"], progress["progress_id"], time.time()))
-            self._event(db, target_project_id, "project_progress_received", f"peer:{outbox_id}",
-                        {"source_project_id": row["project_id"], "progress_id": progress["progress_id"], "outbox_id": outbox_id})
+            if target.get("kind") == "progress_query":
+                if not self._answer_progress_query(db, row, target, target_project_id):
+                    return False
+            else:
+                progress = db.execute("SELECT * FROM project_progress WHERE progress_id=? AND project_id=?",
+                                      (target.get("progress_id"), row["project_id"])).fetchone()
+                if progress is None:
+                    return False
+                db.execute("""INSERT OR IGNORE INTO project_progress_receipts
+                    (project_id,source_project_id,connection_id,progress_id,received_at) VALUES(?,?,?,?,?)""",
+                    (target_project_id, row["project_id"], row["connection_id"], progress["progress_id"], time.time()))
+                self._receive_progress_reply(db, row, target_project_id, progress["progress_id"])
+                self._event(db, target_project_id, "project_progress_received", f"peer:{outbox_id}",
+                            {"source_project_id": row["project_id"], "progress_id": progress["progress_id"], "outbox_id": outbox_id})
             self._event(db, row["project_id"], "delivery_sent", f"peer:{outbox_id}:ack",
                         {"outbox_id": outbox_id, "channel": "project_peer", "target_project_id": target_project_id})
             db.execute("""UPDATE project_outbox SET status='sent',sent_at=?,lease_token=NULL,lease_until=NULL,last_error=NULL

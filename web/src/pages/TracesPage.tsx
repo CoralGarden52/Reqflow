@@ -129,14 +129,18 @@ export function TracesPage() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (!sessionId) { setAnalysis(null); setErrStatus(0); return; }
+    let active = true;
+    setAnalysis(null); setErrStatus(0);
+    if (!sessionId) { setLoading(false); return; }
     setLoading(true);
     void api.fetchTraceAnalysis(sessionId).then(({ ok, status, data }) => {
+      if (!active) return;
       setLoading(false);
       if (ok) { setAnalysis(data as Analysis); setErrStatus(0); return; }
       setAnalysis(null);
       setErrStatus(status || 500);
     });
+    return () => { active = false; };
   }, [sessionId]);
 
   if (!sessionId) return <Navigate to="/chat" replace />;

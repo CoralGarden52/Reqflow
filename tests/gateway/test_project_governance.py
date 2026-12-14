@@ -102,7 +102,7 @@ class FakeModel(Model):
             items = list(grouped.values())
         elif "analyses" in payload:
             items = [item for part in payload["analyses"] for role in ("requirement", "dependency", "risk")
-                     for item in part[role]["items"]]
+                     if part.get(role) is not None for item in part[role]["items"]]
         else:
             role = "risk" if "只提出 risk" in messages[0].content else (
                 "dependency" if "只提出 dependency" in messages[0].content else "requirement")
@@ -193,29 +193,35 @@ async def test_failed_model_keeps_inbox_and_cursor_retryable(store, project):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", ['{"summary":"broken" "items":[]}', '{"summary":42}'])
-async def test_invalid_role_output_retries_only_failed_role(store, project, invalid):
+@pytest.mark.parametrize(("role", "invalid", "first_status"), [
+    ("risk", '{"summary":"broken" "items":[]}', "partial"),
+    ("risk", '{"summary":42}', "failed"),
+    ("dependency", '{"summary":"wrong role","items":[{"kind":"task","after":{"title":"Build"},"reason":"requested","source_refs":["message"]}]}', "partial"),
+    ("risk", '{"summary":"wrong role","items":[{"kind":"decision","after":{"title":"Choose"},"reason":"requested","source_refs":["message"]}]}', "partial"),
+])
+async def test_invalid_role_output_retries_only_affected_role(store, project, role, invalid, first_status):
     attempts = []
 
-    class InvalidRiskModel(FakeModel):
+    class InvalidRoleModel(FakeModel):
         async def response(self, messages):
-            if "只提出 risk" in messages[0].content:
+            if f"只提出 {role}" in messages[0].content:
                 attempts.append(messages)
                 if len(attempts) == 1:
                     return SimpleNamespace(content=invalid)
             return await super().response(messages)
 
-    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, InvalidRiskModel))
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, InvalidRoleModel))
     await service.handle(message("/reqflow 整理", "ou_owner"))
     await drain(service)
     run = store.collection(project, "owner", "runs")[0]
     assert run["status"] == "succeeded", run["error"]
     calls = store.get_run(project, "owner", run["run_id"])["calls"]
-    assert len([call for call in calls if call["role"] == "requirement"]) == 1
-    assert len([call for call in calls if call["role"] == "dependency"]) == 1
-    risk = [call for call in calls if call["role"] == "risk"]
-    assert sorted(call["status"] for call in risk) == ["failed", "succeeded"]
-    assert all(call["native_run_id"] for call in risk)
+    for other in {"requirement", "dependency", "risk", "main"} - {role}:
+        assert len([call for call in calls if call["role"] == other]) == 1
+    retried = [call for call in calls if call["role"] == role]
+    assert [call["status"] for call in retried] == [first_status, "succeeded"]
+    assert (retried[0]["output"] is not None) == (first_status == "partial")
+    assert all(call["native_run_id"] for call in retried)
     assert len(attempts) == 2
     assert "output_correction" in next(m.content for m in reversed(attempts[1]) if m.role == "user")
     assert len(store.collection(project, "owner", "change_sets")) == 1
@@ -223,10 +229,38 @@ async def test_invalid_role_output_retries_only_failed_role(store, project, inva
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["dependency", "risk"])
+async def test_persistently_out_of_role_output_cannot_create_proposals(store, project, role):
+    class InvalidRoleModel(FakeModel):
+        async def response(self, messages):
+            if f"只提出 {role}" in messages[0].content:
+                return SimpleNamespace(content=json.dumps({"summary": "Wrong role.", "items": [{
+                    "kind": "task", "after": {"title": "Build"}, "reason": "requested", "source_refs": ["message"]}]}))
+            return await super().response(messages)
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, InvalidRoleModel))
+    await service.handle(message("/reqflow 整理", "ou_owner"))
+    await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "partial", run["error"]
+    result = json.loads(run["result"])
+    assert result["warnings"]
+    assert all(item["kind"] != "task" for item in result["items"])
+    assert store.detail(project, "owner")["memory"] is None
+    calls = store.get_run(project, "owner", run["run_id"])["calls"]
+    retried = [call for call in calls if call["role"] == role]
+    assert len(retried) == 2
+    assert all(call["status"] == "partial" and json.loads(call["output"])["summary"] == "Wrong role." for call in retried)
+    assert all(json.loads(call["output"])["items"] == [] for call in retried)
+    assert store.collection(project, "owner", "change_sets") == []
+    assert store.state(project, "owner")["version"] == 0
+
+
+@pytest.mark.asyncio
 async def test_persistently_invalid_output_stops_after_one_retry(store, project):
     class InvalidModel(FakeModel):
         async def response(self, messages):
-            return SimpleNamespace(content='{"summary":"broken" "items":[]}')
+            return SimpleNamespace(content='{"summary":42,"items":[]}')
 
     service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, InvalidModel))
     await service.handle(message("/reqflow 整理", "ou_owner"))
@@ -235,12 +269,241 @@ async def test_persistently_invalid_output_stops_after_one_retry(store, project)
     assert run["status"] == "failed"
     assert "自动重试" in run["error"]
     calls = store.get_run(project, "owner", run["run_id"])["calls"]
-    assert len(calls) == 2
+    assert len(calls) == 6
+    assert {role: sum(call["role"] == role for call in calls)
+            for role in ("requirement", "dependency", "risk")} == {"requirement": 2, "dependency": 2, "risk": 2}
     assert all(call["status"] == "failed" for call in calls)
     assert store.detail(project, "owner")["memory"] is None
     assert len(store.inbox(project, "owner")["messages"]) == 1
     assert store.collection(project, "owner", "change_sets") == []
     assert store.state(project, "owner")["version"] == 0
+
+
+@pytest.mark.asyncio
+async def test_wrapped_json_and_extra_model_metadata_do_not_require_retry(store, project):
+    class WrappedModel(FakeModel):
+        async def response(self, messages):
+            response = await super().response(messages)
+            if "你是 ReqFlow 项目治理团队" in messages[0].content:
+                data = json.loads(response.content)
+                data["confidence"] = 0.9
+                for item in data["items"]:
+                    item["explanation"] = "模型附加说明"
+                    item["after"]["confidence"] = 0.8
+                response.content = "分析如下：\n```json\n" + json.dumps(data) + "\n```\n请审阅。"
+            return response
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, WrappedModel))
+    await service.handle(message("/reqflow 整理", "ou_owner"))
+    await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "succeeded", run["error"]
+    assert len(store.get_run(project, "owner", run["run_id"])["calls"]) == 4
+    assert len(store.collection(project, "owner", "change_sets")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_role", ["requirement", "dependency", "risk", "main"])
+async def test_single_role_outage_retains_draft_and_retry_completes(store, project, failed_role):
+    from reqflow.projects.governance import GovernanceAgent
+
+    original = GovernanceAgent.analyze
+
+    async def unavailable(agent, context):
+        if agent.role == failed_role:
+            raise asyncio.TimeoutError("injected model timeout")
+        return await original(agent, context)
+
+    manager = MagicMock(send=AsyncMock(return_value=True))
+    service = ProjectService(store, manager, GovernanceRunner(store, FakeModel))
+    with patch.object(GovernanceAgent, "analyze", unavailable):
+        await service.handle(message("/reqflow 整理", "ou_owner"))
+        await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "partial", run["error"]
+    result = json.loads(run["result"])
+    assert result["summary"] and result["items"] and result["warnings"]
+    assert result["change_set_id"] is None
+    assert store.collection(project, "owner", "change_sets") == []
+    assert store.detail(project, "owner")["memory"] is None
+    assert store.state(project, "owner")["version"] == 0
+    assert "部分完成" in manager.send.call_args.args[2]
+    reopened = ProjectStore(store.path)
+    assert reopened.get_run(project, "owner", run["run_id"])["status"] == "partial"
+    service.retry(project, "owner", run["run_id"])
+    await drain(service)
+    completed = store.get_run(project, "owner", run["run_id"])
+    assert completed["status"] == "succeeded", completed["error"]
+    assert completed["attempt"] == 2
+    assert len(store.collection(project, "owner", "change_sets")) == 1
+    assert store.detail(project, "owner")["memory"]["cursor"] == 1
+
+
+@pytest.mark.asyncio
+async def test_malformed_item_does_not_discard_other_valid_items(store, project):
+    class MixedModel(FakeModel):
+        async def response(self, messages):
+            response = await super().response(messages)
+            if "只提出 risk" in messages[0].content:
+                data = json.loads(response.content)
+                data["items"].append({"kind": "risk", "reason": "缺少标题和来源"})
+                response.content = json.dumps(data)
+            return response
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, MixedModel))
+    await service.handle(message("/reqflow 整理", "ou_owner"))
+    await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "partial", run["error"]
+    result = json.loads(run["result"])
+    assert {item["kind"] for item in result["items"]} == {"requirement", "dependency", "risk"}
+    assert result["warnings"]
+    risk_calls = [call for call in store.get_run(project, "owner", run["run_id"])["calls"] if call["role"] == "risk"]
+    assert len(risk_calls) == 2
+    assert all(call["status"] == "partial" and len(json.loads(call["output"])["items"]) == 1 for call in risk_calls)
+
+
+@pytest.mark.asyncio
+async def test_permission_error_cannot_be_treated_as_a_partial_result(store, project):
+    from reqflow.projects.governance import GovernanceAgent
+
+    original = GovernanceAgent.analyze
+
+    async def revoked(agent, context):
+        if agent.role == "risk":
+            raise ProjectError("当前项目访问权限已撤销", 403)
+        return await original(agent, context)
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, FakeModel))
+    with patch.object(GovernanceAgent, "analyze", revoked):
+        await service.handle(message("/reqflow 整理", "ou_owner"))
+        await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "failed" and "权限已撤销" in run["error"]
+    assert run["result"] is None
+    assert store.detail(project, "owner")["memory"] is None
+    assert store.collection(project, "owner", "change_sets") == []
+
+
+@pytest.mark.asyncio
+async def test_failed_later_batch_retains_prior_batch_without_advancing_cursor(store, project):
+    from reqflow.projects.governance import GovernanceAgent
+
+    original = GovernanceAgent.analyze
+
+    async def fail_second_batch(agent, context):
+        if context.get("batch") == 2:
+            raise json.JSONDecodeError("injected invalid output", "bad", 0)
+        return await original(agent, context)
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, FakeModel))
+    await service.handle(message("第一批需求" * 1400, "ou_product", "first-batch"))
+    with patch.object(GovernanceAgent, "analyze", fail_second_batch):
+        await service.handle(message("/reqflow 整理" + "第二批需求" * 1400, "ou_owner", "second-batch"))
+        await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "partial", run["error"]
+    result = json.loads(run["result"])
+    assert result["summary"] and result["items"]
+    assert any("第 2 批" in warning for warning in result["warnings"])
+    assert store.detail(project, "owner")["memory"] is None
+    assert len(store.inbox(project, "owner")["messages"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_partial_draft_cannot_bypass_source_validation(store, project):
+    store.ingest(message("需要登录锁定"), "")
+    run = store.enqueue(project, "owner", "整理", "unsafe-partial")
+    context = store.begin_run(run["run_id"])
+    context["analysis_warnings"] = ["风险分析未完成"]
+    proposal = Proposal(summary="有效摘要", items=[{"kind": "requirement", "after": {"title": "登录锁定"},
+                        "reason": "讨论提出", "source_refs": ["another-project-message"]}])
+    with pytest.raises(ProjectError, match="不在本次上下文"):
+        store.save_result(run["run_id"], context, proposal)
+    saved = store.get_run(project, "owner", run["run_id"])
+    assert saved["status"] == "running" and saved["result"] is None
+    assert store.detail(project, "owner")["memory"] is None
+
+
+def test_partial_delivery_can_be_recovered_but_cannot_be_retried_after_analysis_retry(store, project):
+    store.ingest(message("/reqflow 整理", "ou_owner"), "command")
+    run = store.collection(project, "owner", "runs")[0]
+    context = store.begin_run(run["run_id"])
+    context["analysis_warnings"] = ["风险分析未完成"]
+    store.save_result(run["run_id"], context, Proposal(summary="已保留需求分析草稿。"))
+    reopened = ProjectStore(store.path)
+    with reopened.connection() as db:
+        db.execute("DELETE FROM project_outbox WHERE run_id=?", (run["run_id"],))
+    reopened.recover()
+    delivery = reopened.outbox(project, "owner")[0]
+    with reopened.read_connection() as db:
+        body = db.execute("SELECT body FROM project_outbox WHERE outbox_id=?", (delivery["outbox_id"],)).fetchone()[0]
+    assert "部分完成" in body and "游标未推进" in body
+    reopened.requeue_run_reply(project, "owner", run["run_id"])
+    assert len(reopened.outbox(project, "owner")) == 1
+    reopened.retry(project, "owner", run["run_id"])
+    assert reopened.outbox(project, "owner")[0]["status"] == "cancelled"
+    with reopened.connection() as db:
+        db.execute("UPDATE project_outbox SET status='dead' WHERE outbox_id=?", (delivery["outbox_id"],))
+    with pytest.raises(ProjectError, match="已经重试"):
+        reopened.retry_delivery(project, "owner", delivery["outbox_id"])
+
+
+@pytest.mark.asyncio
+async def test_knowledge_format_failure_retains_discussion_but_not_unvalidated_evidence(store, project, tmp_path):
+    from reqflow.projects.knowledge_reader import ProjectKnowledgeReader
+    from reqflow.projects.model_output import ModelOutputError
+
+    store.bind_workspace(project, "owner", str(tmp_path))
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, FakeModel))
+    with patch.object(ProjectKnowledgeReader, "retrieve", AsyncMock(side_effect=ModelOutputError("bad references"))):
+        await service.handle(message("/reqflow 整理", "ou_owner"))
+        await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "partial", run["error"]
+    context = json.loads(store.get_run(project, "owner", run["run_id"])["context"])
+    assert "knowledge_evidence" not in context
+    assert "knowledge_unavailable" in context
+    assert json.loads(run["result"])["summary"]
+    assert store.detail(project, "owner")["memory"] is None
+
+
+@pytest.mark.asyncio
+async def test_role_correction_shares_the_initial_time_budget(store, project):
+    from reqflow.projects.governance import GovernanceAgent
+
+    store.ingest(message("需要登录锁定"), "")
+    run = store.enqueue(project, "owner", "整理", "role-deadline")
+    context = store.begin_run(run["run_id"])
+    budgets = []
+
+    async def analyze(agent, part):
+        budgets.append(agent.timeout)
+        await asyncio.sleep(0.01)
+        if len(budgets) == 1:
+            raise json.JSONDecodeError("bad output", "bad", 0)
+        return Proposal(summary="已修正格式。")
+
+    warnings = []
+    with patch.object(GovernanceAgent, "analyze", analyze):
+        result = await GovernanceRunner(store, FakeModel, timeout=30).call(run["run_id"], "requirement", context, warnings)
+    assert result["summary"] == "已修正格式。" and not warnings
+    assert len(budgets) == 2 and 0 < budgets[1] < budgets[0] <= 35
+
+
+@pytest.mark.asyncio
+async def test_cancelled_analysis_remains_recoverable_without_saving_a_partial_result(store, project):
+    from reqflow.projects.governance import GovernanceAgent
+
+    service = ProjectService(store, MagicMock(send=AsyncMock(return_value=True)), GovernanceRunner(store, FakeModel))
+    with patch.object(GovernanceAgent, "analyze", AsyncMock(side_effect=asyncio.CancelledError)):
+        await service.handle(message("/reqflow 整理", "ou_owner"))
+        with pytest.raises(asyncio.CancelledError):
+            await drain(service)
+    run = store.collection(project, "owner", "runs")[0]
+    assert run["status"] == "queued" and run["result"] is None
+    assert store.detail(project, "owner")["memory"] is None
+    assert store.collection(project, "owner", "change_sets") == []
 
 
 @pytest.mark.asyncio

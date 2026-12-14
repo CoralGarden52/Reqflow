@@ -213,6 +213,7 @@ export type AppState = {
   users: Array<{
     user_id: string; role: string; created_at: string;
     password_is_initial: boolean; has_password: boolean; is_admin: boolean;
+    job_title?: string;
   }>;
 };
 

@@ -31,6 +31,12 @@ class MemberCreate(Contract):
     display_name: str = Field(min_length=1, max_length=120)
     role: Literal["owner", "manager", "member"] = "member"
     account_id: str | None = Field(default=None, min_length=1, max_length=120)
+    job_title: str = Field(default="", max_length=60)
+
+
+class MemberUpdate(Contract):
+    job_title: str = Field(default="", max_length=60)
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
 
 
 class ChatMessageInput(Contract):
@@ -76,6 +82,12 @@ class ConnectionReviewInput(Contract):
 
 class ProgressInput(Contract):
     summary: str = Field(min_length=1, max_length=4000)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+class ProgressQueryInput(Contract):
+    target_project_id: str = Field(min_length=1, max_length=120)
+    question: str = Field(min_length=1, max_length=2000)
     idempotency_key: str = Field(min_length=1, max_length=128)
 
 

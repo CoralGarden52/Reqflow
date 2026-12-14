@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call, type ChangeSet, type History, type InboxPage, type ProjectDetail, type ProjectExecution, type Run, type StateObject } from "./api";
+import { call, ProjectApiError, type ChangeSet, type History, type InboxPage, type ProjectDetail, type ProjectExecution, type Run, type StateObject } from "./api";
+import { getProjectStrings } from "./i18n";
 import { useProjectSync } from "./useProjectSync";
 
 export interface ProjectData {
@@ -9,6 +10,7 @@ export interface ProjectData {
 
 export function useProject(id: string | undefined, search: string, page: number) {
   const [data, setData] = useState<ProjectData | null>(null);
+  const [revision, setRevision] = useState(0);
   const sync = useProjectSync(data && data.detail.project_id === id && data.detail.channel === "reqflow" ? id : undefined);
   const [error, setError] = useState("");
   const generation = useRef(0);
@@ -29,10 +31,14 @@ export function useProject(id: string | undefined, search: string, page: number)
       ]);
       if (generation.current === current) {
         setData({ detail, inbox, state, runs: runs.runs, changes: changes.change_sets, history: history.history, executions: executions.executions });
+        setRevision(value => value + 1);
         setError("");
       }
     } catch (e) {
-      if (generation.current === current) setError(e instanceof Error ? e.message : "加载失败");
+      if (generation.current === current) {
+        if (e instanceof ProjectApiError && [403, 404].includes(e.status)) setData(null);
+        setError(e instanceof Error ? e.message : getProjectStrings().common.loadFailed);
+      }
     } finally {
       if (generation.current === current) {
         loading.current = false;
@@ -53,5 +59,5 @@ export function useProject(id: string | undefined, search: string, page: number)
     return () => window.clearInterval(timer);
   }, [refresh, sync.mode]);
   useEffect(() => { if (sync.revision) void refresh(); }, [sync.revision, refresh]);
-  return { data, error, refresh, sync };
+  return { data, error, refresh, sync, revision };
 }

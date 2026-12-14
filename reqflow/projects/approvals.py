@@ -21,6 +21,20 @@ CREATE INDEX IF NOT EXISTS project_item_comments_change ON project_item_comments
 
 class ApprovalStore:
     @staticmethod
+    def _approval_state(db, project_id, state):
+        pending = db.execute("""SELECT c.snapshot,
+            (SELECT count(*) FROM project_item_reviews r WHERE r.change_set_id=c.change_set_id) AS reviewed_count
+            FROM change_sets c WHERE c.project_id=? AND c.status='pending_review'""", (project_id,)).fetchall()
+        counts = {}
+        for obj in state["objects"]:
+            kind = obj["kind"]
+            counts[kind] = counts.get(kind, 0) + 1
+        return {"state_version": state["version"], "approved_object_count": len(state["objects"]),
+                "approved_counts": counts, "pending_proposal_count": len(pending),
+                "pending_item_count": sum(len(json.loads(row["snapshot"])["items"]) - row["reviewed_count"] for row in pending),
+                "object_status_meaning": "business_workflow"}
+
+    @staticmethod
     def _review_item_snapshot(db, project_id, change_set_id, index, snapshot_hash):
         row = db.execute("SELECT * FROM change_sets WHERE project_id=? AND change_set_id=?", (project_id, change_set_id)).fetchone()
         if row is None:
@@ -103,10 +117,13 @@ class ApprovalStore:
         rows = db.execute("""SELECT r.item_index,r.decision,r.comment,c.snapshot FROM (
             SELECT change_set_id,item_index,decision,comment,created_at FROM project_item_reviews
             UNION ALL SELECT change_set_id,item_index,'comment',comment,created_at FROM project_item_comments
+            UNION ALL SELECT change_set_id,NULL,decision,comment,created_at FROM reviews
             ) r JOIN change_sets c USING(change_set_id) WHERE c.project_id=? ORDER BY r.created_at DESC LIMIT 20""", (project_id,)).fetchall()
         feedback = []
         for row in rows:
-            item = json.loads(row["snapshot"])["items"][row["item_index"]]
-            feedback.append({"title": (item["after"] or item["before"])["title"],
-                             "decision": row["decision"], "comment": row["comment"]})
+            items = json.loads(row["snapshot"])["items"]
+            reviewed = items if row["item_index"] is None else [items[row["item_index"]]]
+            for item in reviewed:
+                feedback.append({"title": (item["after"] or item["before"])["title"],
+                                 "decision": row["decision"], "comment": row["comment"]})
         return feedback
