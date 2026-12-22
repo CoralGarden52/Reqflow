@@ -79,7 +79,7 @@ Markdown notes, metadata, and `[[wikilink]]` connections form a knowledge graph.
 - Native memory extraction, context compression, and context-window continuation preserve useful context and recall relevant project memory in later sessions.
 - Agents use tools such as Glob, Grep, and Read to inspect project materials and source code.
 - Owners and Managers can bind local directories to ReqFlow or Feishu conversations. Feishu supports directory binding and read-only code analysis; ReqFlow group chats also provide an explicit project-editing mode for code changes.
-- Execution uses platform-specific sandbox mechanisms: Windows ACLs and restricted tokens, Linux namespaces and seccomp, and macOS Seatbelt. See the [sandbox design](docs/SANDBOX_DESIGN.zh-CN.md) for scope and details.
+- Execution uses platform-specific sandbox mechanisms: Windows ACLs and restricted tokens, Linux namespaces and seccomp, and macOS Seatbelt.
 
 **Approving a proposal updates official project state. Code changes require a separate project execution flow.** Project memory does not replace human approval.
 
@@ -139,27 +139,13 @@ Windows example:
 .\.venv\Scripts\python.exe -m reqflow.gateway.main --host 127.0.0.1 --port 8881 --channels feishu
 ```
 
-On macOS / Linux, use `.venv/bin/python` with the same module and arguments. Long-connection mode does not require a public webhook URL. See the [Feishu setup guide](docs/FEISHU_END_TO_END.zh-CN.md) for permissions and troubleshooting.
+On macOS / Linux, use `.venv/bin/python` with the same module and arguments. Long-connection mode does not require a public webhook URL.
 
 ## Data and Deployment
 
 The Gateway runs on your machine. Its default data directory is `~/.reqflow`; the actual location follows your runtime configuration. Include project state, approval records, conversation memory, and documents in deployment backups.
 
 Model requests go to the configured model service, and Feishu messages use the Feishu channel. Confirm the permitted scope for project files before binding a local directory.
-
-## Documentation
-
-The following detailed guides are currently in Chinese:
-
-- [Native group chat](docs/NATIVE_GROUP_CHAT.zh-CN.md)
-- [Feishu setup and troubleshooting](docs/FEISHU_END_TO_END.zh-CN.md)
-- [LLM Wiki](docs/PROJECT_LLM_WIKI.zh-CN.md)
-- [Project directories and Wiki](docs/PROJECT_WORKSPACE_AND_WIKI.zh-CN.md)
-- [Native context and project memory](docs/PROJECT_NATIVE_CONTEXT.zh-CN.md)
-- [Cross-project communication and durability](docs/PROJECT_COMMUNICATION_AND_DURABILITY.zh-CN.md)
-- [Single-host workers and performance measurements](docs/SINGLE_HOST_WORKERS_PERFORMANCE.zh-CN.md)
-- [Sandbox design](docs/SANDBOX_DESIGN.zh-CN.md)
-- [Product and technical design](docs/REQFLOW_PRD_AND_TECHNICAL_DESIGN.zh-CN.md)
 
 ## Contributing and License
 

@@ -23,7 +23,7 @@
 </p>
 
 <p align="center">
-  简体中文 · <a href="README_EN.md">English</a> · <a href="#源码安装与启动">快速开始</a> · <a href="#核心能力">核心能力</a> · <a href="#技术架构">技术架构</a> · <a href="#文档导航">文档导航</a>
+  简体中文 · <a href="README_EN.md">English</a> · <a href="#源码安装与启动">快速开始</a> · <a href="#核心能力">核心能力</a> · <a href="#技术架构">技术架构</a>
 </p>
 
 ## 项目介绍
@@ -87,7 +87,7 @@ ReqFlow 面向研发团队，将群聊讨论、项目资料和代码上下文整
 
 ### 文档与 LLM Wiki
 
-项目「文档」页支持 Tiptap + Yjs 实时协作、远端光标、IndexedDB 断线恢复、图片和附件内容块、`/` 插入菜单、锚点评论、建议模式、站内通知、逐人 ACL、命名版本、文档树拖动、可撤销的公开只读链接和 Markdown 导出。在线文档可作为项目知识来源，上传的 PDF、Office 等原始资料在「上传资料」中管理。Yjs 房间由单 Gateway 进程负责广播，更新和检查点保存在项目 SQLite；多进程广播需在横向扩展前补齐。详见 [文档编辑与协作设计](docs/PROJECT_DOCUMENT_EDITING_AND_COLLABORATION.zh-CN.md)。
+项目「文档」页支持 Tiptap + Yjs 实时协作、远端光标、IndexedDB 断线恢复、图片和附件内容块、`/` 插入菜单、锚点评论、建议模式、站内通知、逐人 ACL、命名版本、文档树拖动、可撤销的公开只读链接和 Markdown 导出。在线文档可作为项目知识来源，上传的 PDF、Office 等原始资料在「上传资料」中管理。Yjs 房间由单 Gateway 进程负责广播，更新和检查点保存在项目 SQLite；多进程广播需在横向扩展前补齐。
 
 支持上传 TXT、Markdown、CSV、JSON，以及通过可选文档解析依赖 Docling 读取 PDF、Word、Excel、PowerPoint 等资料。首次解析 PDF 时可能需要下载布局与 OCR 模型。
 
@@ -116,7 +116,7 @@ Wiki 从原始资料和项目记忆中增量整理具体事实，优先更新已
 - 使用原生记忆提取、上下文压缩和换窗续接，在后续会话中自动召回相关项目记忆。
 - Agent 可通过 Glob、Grep、Read 等工具读取项目资料和代码。
 - Owner 或 Manager 可为站内或飞书会话绑定本地项目目录；飞书支持目录绑定与只读代码分析，站内群聊还可显式切换到“修改项目”执行代码变更。
-- 代码执行使用平台对应的沙箱机制：Windows ACL 与受限 Token、Linux namespaces 与 seccomp、macOS Seatbelt。具体边界见[沙箱设计](docs/SANDBOX_DESIGN.zh-CN.md)。
+- 代码执行使用平台对应的沙箱机制：Windows ACL 与受限 Token、Linux namespaces 与 seccomp、macOS Seatbelt。
 
 **审批通过会更新正式项目状态；修改代码需要单独进入项目执行流程。** 项目记忆也不会代替人工审批。
 
@@ -154,7 +154,7 @@ flowchart TD
 | 业务持久化 | SQLite 保存项目状态、审批、事件、Inbox / Outbox 与持久任务 |
 | 可选中间件 | Redis 缓存与更新提醒；RabbitMQ + aio-pika 分发独立进程任务 |
 
-默认使用本地调度，无需 Redis 或 RabbitMQ。启用外部 Worker 后，SQLite 仍是业务数据依据，Redis 和消息队列不替代正式状态与审批记录。当前多 Worker 方案面向单机多进程，共用数据库路径；Yjs 文档房间仍由单 Gateway 进程广播。部署方法与实测边界见[单机多 Worker 与性能实测](docs/SINGLE_HOST_WORKERS_PERFORMANCE.zh-CN.md)。
+默认使用本地调度，无需 Redis 或 RabbitMQ。启用外部 Worker 后，SQLite 仍是业务数据依据，Redis 和消息队列不替代正式状态与审批记录。当前多 Worker 方案面向单机多进程，共用数据库路径；Yjs 文档房间仍由单 Gateway 进程广播。
 
 ## 源码安装与启动
 
@@ -206,7 +206,7 @@ Windows 示例：
 .\.venv\Scripts\python.exe -m reqflow.gateway.main --host 127.0.0.1 --port 8881 --channels feishu
 ```
 
-macOS / Linux 使用 `.venv/bin/python` 执行相同模块及参数。长连接模式无需配置公网 Webhook 地址。完整配置、权限和排查步骤见[飞书端到端接入指南](docs/FEISHU_END_TO_END.zh-CN.md)。
+macOS / Linux 使用 `.venv/bin/python` 执行相同模块及参数。长连接模式无需配置公网 Webhook 地址。
 
 ## 数据与部署
 
@@ -230,22 +230,8 @@ Reqflow/
 ├── desktop/            # Electron 桌面外壳
 ├── sdk-ts/             # Gateway 的 TypeScript HTTP 客户端
 ├── examples/           # 使用示例
-├── tests/              # 自动化测试
-└── docs/               # 产品、架构与接入文档
+└── tests/              # 自动化测试
 ```
-
-## 文档导航
-
-- [站内群聊](docs/NATIVE_GROUP_CHAT.zh-CN.md)
-- [飞书接入与排查](docs/FEISHU_END_TO_END.zh-CN.md)
-- [LLM Wiki](docs/PROJECT_LLM_WIKI.zh-CN.md)
-- [文档编辑与协作](docs/PROJECT_DOCUMENT_EDITING_AND_COLLABORATION.zh-CN.md)
-- [项目目录与 Wiki](docs/PROJECT_WORKSPACE_AND_WIKI.zh-CN.md)
-- [原生上下文与项目记忆](docs/PROJECT_NATIVE_CONTEXT.zh-CN.md)
-- [跨项目通信与持久化](docs/PROJECT_COMMUNICATION_AND_DURABILITY.zh-CN.md)
-- [单机多 Worker 与性能实测](docs/SINGLE_HOST_WORKERS_PERFORMANCE.zh-CN.md)
-- [沙箱设计](docs/SANDBOX_DESIGN.zh-CN.md)
-- [产品与技术设计](docs/REQFLOW_PRD_AND_TECHNICAL_DESIGN.zh-CN.md)
 
 ## 贡献与许可
 
