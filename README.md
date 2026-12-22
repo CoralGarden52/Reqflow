@@ -1,10 +1,45 @@
-# ReqFlow · 研发需求与项目协同助手
+<p align="center">
+  <img src="web/src/assets/reqflow-mark.png" width="112" alt="ReqFlow Logo" />
+</p>
 
-[English](README_EN.md) | 简体中文
+<h1 align="center">ReqFlow · 研发需求与项目协同助手</h1>
 
-ReqFlow 面向研发团队，将群聊讨论、项目资料和代码上下文整理为可执行的需求、依赖、风险与任务，并通过人工审批维护正式项目状态。
+<p align="center">从团队讨论到需求提案、人工审批与项目知识沉淀</p>
 
-团队可以在 ReqFlow 站内群聊或飞书中讨论，由 Agent 协助整理重点、跟进项目和积累记忆。每个项目会话拥有独立的上下文与 Wiki，后续讨论可以复用已整理的事实。
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.10%2B-2563EB?style=flat-square&amp;logo=python&amp;logoColor=white" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/FastAPI-API-2563EB?style=flat-square&amp;logo=fastapi&amp;logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/Pydantic-2-2563EB?style=flat-square&amp;logo=pydantic&amp;logoColor=white" alt="Pydantic 2" />
+  <img src="https://img.shields.io/badge/React-19-2563EB?style=flat-square&amp;logo=react&amp;logoColor=white" alt="React 19" />
+  <img src="https://img.shields.io/badge/TypeScript-5.8-2563EB?style=flat-square&amp;logo=typescript&amp;logoColor=white" alt="TypeScript 5.8" />
+  <img src="https://img.shields.io/badge/Vite-6-2563EB?style=flat-square&amp;logo=vite&amp;logoColor=white" alt="Vite 6" />
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/SQLite-项目存储-18181B?style=flat-square&amp;logo=sqlite&amp;logoColor=white" alt="SQLite 项目存储" />
+  <img src="https://img.shields.io/badge/Redis-可选缓存-18181B?style=flat-square&amp;logo=redis&amp;logoColor=white" alt="Redis 可选缓存" />
+  <img src="https://img.shields.io/badge/RabbitMQ-可选任务队列-18181B?style=flat-square&amp;logo=rabbitmq&amp;logoColor=white" alt="RabbitMQ 可选任务队列" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-18181B?style=flat-square" alt="Apache License 2.0" /></a>
+</p>
+
+<p align="center">
+  简体中文 · <a href="README_EN.md">English</a> · <a href="#源码安装与启动">快速开始</a> · <a href="#核心能力">核心能力</a> · <a href="#技术架构">技术架构</a> · <a href="#文档导航">文档导航</a>
+</p>
+
+## 项目介绍
+
+ReqFlow 面向研发团队，将群聊讨论、项目资料和代码上下文整理为可执行的需求、依赖、风险与任务，并通过人工审批维护正式项目状态。它把讨论、分析、审批和知识沉淀放进同一条协作流程，帮助团队持续跟进“讨论了什么、决定了什么、接下来做什么”。
+
+团队可以在站内群聊或飞书中发起讨论，由需求、依赖、风险等 Agent 分工分析，生成可逐项审核的变更提案。每个项目会话拥有独立的上下文与 Wiki，后续问答和分析可以复用已整理的事实，减少反复补充背景。
+
+| 场景 | ReqFlow 提供的支持 |
+| --- | --- |
+| 需求澄清与评审 | 汇总讨论和资料，整理需求、验收条件及待确认问题 |
+| 项目推进与协作 | 分析依赖和风险，通过看板、时间线等视图跟进工作 |
+| 项目知识维护 | 协作文档、资料解析与 LLM Wiki，关联来源和历史版本 |
+| 结合代码分析 | 按会话绑定项目目录，读取代码上下文；站内可显式进入修改流程 |
+
+**技术栈：** Python 3.10+ · FastAPI · Pydantic 2 · React 19 · TypeScript · Vite · SQLite · Tiptap / Yjs · Docling；Redis / RabbitMQ 用于可选缓存与多 Worker 部署。
 
 ## 典型工作流程
 
@@ -91,6 +126,36 @@ Inbox 先记录整理请求、审批事件与子任务结果，Outbox 先保存�
 
 跨项目通信复用原生会话通信能力，在双方授权范围内交换项目进度，协助识别依赖与阻塞，不自动共享全部群聊内容。
 
+## 技术架构
+
+```mermaid
+flowchart TD
+    Web["Web · React / TypeScript"] --> Gateway["Gateway · FastAPI"]
+    Feishu["飞书机器人 · 长连接"] --> Gateway
+    Gateway --> Analysis["Agent 编排 · 需求 / 依赖 / 风险 / 综合"]
+    Analysis --> Proposal["候选变更提案"]
+    Proposal --> Review["Owner / Manager 逐项审批"]
+    Review --> Store[("SQLite · 正式状态 / 历史 / Inbox / Outbox")]
+    Gateway --> Knowledge["Tiptap / Yjs 协作文档 · Docling 资料解析 · LLM Wiki"]
+    Knowledge --> Store
+    Gateway -. "可选缓存与更新提醒" .-> Redis["Redis"]
+    Gateway -. "可选任务分发" .-> Queue["RabbitMQ"]
+    Queue --> Workers["独立 Worker · 文档 / Wiki / 分析 / 通知"]
+    Workers --> Store
+```
+
+| 层次 | 技术与职责 |
+| --- | --- |
+| Web 界面 | React 19、TypeScript、Vite；项目视图、群聊和审批交互 |
+| 协作文档 | Tiptap + Yjs；WebSocket 同步，IndexedDB 保存本地编辑状态 |
+| 服务与渠道 | FastAPI、Uvicorn、WebSocket / SSE、飞书 SDK |
+| Agent 运行时 | Python、Pydantic、模型适配层、工具调用、子 Agent 与会话记忆 |
+| 资料与知识 | Docling 可选解析、Markdown Wiki、实体关联与上下文召回 |
+| 业务持久化 | SQLite 保存项目状态、审批、事件、Inbox / Outbox 与持久任务 |
+| 可选中间件 | Redis 缓存与更新提醒；RabbitMQ + aio-pika 分发独立进程任务 |
+
+默认使用本地调度，无需 Redis 或 RabbitMQ。启用外部 Worker 后，SQLite 仍是业务数据依据，Redis 和消息队列不替代正式状态与审批记录。当前多 Worker 方案面向单机多进程，共用数据库路径；Yjs 文档房间仍由单 Gateway 进程广播。部署方法与实测边界见[单机多 Worker 与性能实测](docs/SINGLE_HOST_WORKERS_PERFORMANCE.zh-CN.md)。
+
 ## 源码安装与启动
 
 需要 Python 3.10+；构建 Web 界面还需要 Node.js 与 npm。以下命令在仓库根目录执行。
@@ -148,6 +213,26 @@ macOS / Linux 使用 `.venv/bin/python` 执行相同模块及参数。长连接�
 Gateway 在本机运行，默认数据目录为 `~/.reqflow`，具体位置以运行配置为准。项目状态、审批记录、会话记忆和文档需要随部署一起备份。
 
 模型请求会发送到所配置的模型服务，飞书消息通过飞书渠道收发；绑定项目目录前应确认该项目允许读取与使用的范围。
+
+## 代码目录
+
+```text
+Reqflow/
+├── reqflow/
+│   ├── agent/          # Agent 运行时与执行权限
+│   ├── gateway/        # FastAPI、Web API 与消息渠道
+│   ├── projects/       # 需求治理、审批、文档、Wiki 与 Worker
+│   ├── subagents/      # 子 Agent 调度与结果管理
+│   ├── memory/         # 项目记忆与会话检索
+│   ├── model/          # 模型厂商适配
+│   └── tools/          # 内置工具与外部能力接入
+├── web/                # React + TypeScript 前端
+├── desktop/            # Electron 桌面外壳
+├── sdk-ts/             # Gateway 的 TypeScript HTTP 客户端
+├── examples/           # 使用示例
+├── tests/              # 自动化测试
+└── docs/               # 产品、架构与接入文档
+```
 
 ## 文档导航
 
